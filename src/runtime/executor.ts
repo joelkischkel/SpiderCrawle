@@ -24,6 +24,8 @@ export interface HttpResponse {
 }
 
 const MAX_BODY = 8_000_000;
+// ponytail: one fixed limit for every call; make it per-operation if a site has slow exports.
+export const REQUEST_TIMEOUT_MS = 60_000;
 
 export function formatODataLiteral(value: unknown, literal: string, version: "2" | "4" = "4"): string {
   const s = String(value);
@@ -110,23 +112,24 @@ export function buildRequest(op: Operation, args: CallArgs): HttpRequest {
 }
 
 /** fetch() from inside the app's tab, with the page's cookies and origin. */
-export async function sendInPage(sb: SiteBrowser, req: HttpRequest, opts: { credentials: "include" | "omit" } = { credentials: "include" }): Promise<HttpResponse> {
+export async function sendInPage(sb: SiteBrowser, req: HttpRequest, opts: { credentials: "include" | "omit"; timeoutMs?: number } = { credentials: "include" }): Promise<HttpResponse> {
   const page = await sb.appPage();
   sb.suppress++;
   const t0 = Date.now();
   try {
     const r = await page.evaluate(
-      async ({ url, method, headers, body, credentials, max }) => {
-        const res = await fetch(url, { method, headers, body, credentials, redirect: "follow", cache: "no-store" });
+      async ({ url, method, headers, body, credentials, max, timeout }) => {
+        const res = await fetch(url, { method, headers, body, credentials, redirect: "follow", cache: "no-store", signal: AbortSignal.timeout(timeout) });
         const h: Record<string, string> = {};
         res.headers.forEach((v, k) => (h[k] = v));
         const text = await res.text();
         return { status: res.status, headers: h, text: text.slice(0, max), truncated: text.length > max, finalUrl: res.url };
       },
-      { ...req, credentials: opts.credentials, max: MAX_BODY },
+      { ...req, credentials: opts.credentials, max: MAX_BODY, timeout: opts.timeoutMs ?? REQUEST_TIMEOUT_MS },
     );
     return { ...r, ms: Date.now() - t0 };
   } catch (e) {
+    if (/TimeoutError|timed out/i.test((e as Error).message)) throw new UserError(`No answer from ${new URL(req.url).host} within ${(opts.timeoutMs ?? REQUEST_TIMEOUT_MS) / 1000}s.`, "timeout");
     throw new UserError(`In-page request failed: ${(e as Error).message.split("\n")[0]}. If the API is on another origin without CORS for the app, set executionMode to "direct".`, "network_error");
   } finally {
     sb.suppress--;
@@ -136,7 +139,18 @@ export async function sendInPage(sb: SiteBrowser, req: HttpRequest, opts: { cred
 let cachedUa: string | null = null;
 
 /** Direct HTTP from Node with the profile's cookies and harvested headers. Same-host redirects only. */
-export async function sendDirect(sb: SiteBrowser, profile: SiteProfile, req: HttpRequest, opts: { credentials: "include" | "omit" } = { credentials: "include" }): Promise<HttpResponse> {
+export async function sendDirect(sb: SiteBrowser, profile: SiteProfile, req: HttpRequest, opts: { credentials: "include" | "omit"; timeoutMs?: number } = { credentials: "include" }): Promise<HttpResponse> {
+  const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeoutMs); // one budget for all redirect hops and the body
+  try {
+    return await directHops(sb, profile, req, opts, signal);
+  } catch (e) {
+    if ((e as Error).name === "TimeoutError") throw new UserError(`No answer from ${new URL(req.url).host} within ${timeoutMs / 1000}s.`, "timeout");
+    throw e;
+  }
+}
+
+async function directHops(sb: SiteBrowser, profile: SiteProfile, req: HttpRequest, opts: { credentials: "include" | "omit" }, signal: AbortSignal): Promise<HttpResponse> {
   if (!cachedUa) cachedUa = await (await sb.appPage()).evaluate(() => navigator.userAgent).catch(() => null);
   const t0 = Date.now();
   let url = req.url;
@@ -150,7 +164,7 @@ export async function sendDirect(sb: SiteBrowser, profile: SiteProfile, req: Htt
     }
     headers.origin ??= new URL(profile.startUrl).origin;
     headers.referer ??= profile.startUrl;
-    const res = await fetch(url, { method, headers, body, redirect: "manual" });
+    const res = await fetch(url, { method, headers, body, redirect: "manual", signal });
     const loc = res.headers.get("location");
     if (res.status >= 300 && res.status < 400 && loc) {
       const next = new URL(loc, url);

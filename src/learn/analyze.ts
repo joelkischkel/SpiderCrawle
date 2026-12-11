@@ -3,15 +3,18 @@
  * role -> draft OpenAPI spec (review state of an earlier spec is kept).
  */
 import fs from "node:fs";
+import path from "node:path";
+import SwaggerParser from "@apidevtools/swagger-parser";
 import { hostAllowed, sitePaths } from "../config.js";
 import type { Runner } from "../runtime/runner.js";
 import { loadSpec, mergeReview, opKey, writeSpec } from "../spec/openapi.js";
 import type { Store } from "../store/db.js";
-import type { AuthProfile, Exchange, JSONSchema, Operation, Param, SiteProfile, SiteSpec } from "../types.js";
+import type { AuthProfile, Exchange, GraphQLInfo, JSONSchema, Operation, Param, SiteProfile, SiteSpec } from "../types.js";
 import { apiBase, detectAuth, profileFor, profileIdFor } from "./auth.js";
 import { commonPrefixLength, type Group, mapCrud, opIdFor, snake } from "./crud.js";
 import { linkIds } from "./idflow.js";
-import { INTROSPECTION_QUERY, isOData, odataRoots, opsFromIntrospection, opsFromMetadata, parseGraphQL, parseMetadata, type GqlCall } from "./protocols.js";
+import { scanBundle, type BundleFindings } from "./bundle.js";
+import { asPublishedSpec, INTROSPECTION_QUERY, isOData, odataRoots, opsFromIntrospection, opsFromMetadata, opsFromPublished, parseGraphQL, parseMetadata, SPEC_PATHS, type GqlCall } from "./protocols.js";
 import { inferQuery } from "./query.js";
 import { inferSchema, tryParseJson } from "./schema.js";
 import { applyVariance, joinSegs, templatePath, type TemplatedPath } from "./template.js";
@@ -25,6 +28,8 @@ export interface AnalyzeOptions {
   minimizeHeaders?: boolean;
   /** Also learn analytics/telemetry-looking calls, which are left out by default. */
   includeNoise?: boolean;
+  /** Look for a published OpenAPI/Swagger document on each API origin (needs the logged-in browser). Default true. */
+  discoverSpecs?: boolean;
 }
 
 const NOISE_HOST =
@@ -110,8 +115,19 @@ interface RestGroup extends Group {
 }
 
 export async function analyze(profile: SiteProfile, store: Store, runner: Runner | null, opts: AnalyzeOptions = {}) {
-  const all = store.exchanges().filter((e) => e.status > 0 && e.method !== "OPTIONS" && inScope(e, profile.apiHosts, opts.includeNoise));
+  const hosts = store.hosts().filter((h) => hostAllowed(h, profile.apiHosts));
+  const all = store.exchanges({ hosts }).filter((e) => e.status > 0 && e.method !== "OPTIONS" && inScope(e, profile.apiHosts, opts.includeNoise));
   const notes: string[] = [];
+  const published = all.filter((e) => asPublishedSpec(e.respBody)).map((e) => ({ url: e.url, doc: asPublishedSpec(e.respBody) }));
+
+  // ---- bundle scan: endpoints and GraphQL documents the app's own JavaScript names
+  const apiBases = new Set(all.map((e) => apiBase(e.path)).filter((b) => b !== "/"));
+  const bundle: BundleFindings = { paths: new Set(), graphql: new Map() };
+  const scripts = store.index({ scripts: true }).filter((s) => !NOISE_HOST.test(s.host));
+  for (const s of scripts) {
+    const [ex] = store.exchanges({ scripts: true, ids: [s.id] }); // one bundle in memory at a time
+    if (ex?.respBody && !ex.respBinary) scanBundle(ex.respBody, apiBases, bundle);
+  }
   const exchangesOf = new Map<Operation, Exchange[]>();
   const pathValuesOf = new Map<Operation, Map<string, Set<string>>>();
   const authProfiles = detectAuth(all);
@@ -123,7 +139,7 @@ export async function analyze(profile: SiteProfile, store: Store, runner: Runner
   for (const e of all) {
     const calls = parseGraphQL(e);
     if (calls) gqlCalls.push(...calls);
-    else if (!/\/\$metadata$/.test(e.path)) rest.push(e);
+    else if (!/\/\$metadata$/.test(e.path) && !published.some((p) => p.url === e.url)) rest.push(e);
   }
 
   // ---- REST: template, vary, group
@@ -202,7 +218,12 @@ export async function analyze(profile: SiteProfile, store: Store, runner: Runner
   const observedRootFields = new Set<string>();
   for (const calls of gqlGroups.values()) {
     const c = calls[calls.length - 1];
-    const info = { ...c.info, query: calls.map((x) => x.info.query).find(Boolean) ?? null, persistedHash: calls.map((x) => x.info.persistedHash).find(Boolean) ?? null };
+    const info: GraphQLInfo = { ...c.info, query: calls.map((x) => x.info.query).find(Boolean) ?? null, persistedHash: calls.map((x) => x.info.persistedHash).find(Boolean) ?? null };
+    const found = !info.query && info.operationName ? bundle.graphql.get(info.operationName) : undefined;
+    if (found) {
+      info.recoveredQuery = found.text;
+      info.operationType = found.type;
+    }
     for (const m of info.query?.matchAll(/\{\s*([A-Za-z_]\w*)/g) ?? []) observedRootFields.add(m[1]);
     const name = info.operationName ?? `anonymous_${(info.persistedHash ?? "").slice(0, 8)}`;
     const mutation = info.operationType === "mutation";
@@ -229,7 +250,7 @@ export async function analyze(profile: SiteProfile, store: Store, runner: Runner
       idFlow: [],
       graphql: info,
     };
-    op.description = `${describe(op)} The tool's body is the GraphQL variables object.${info.query ? "" : " Persisted query: only the hash is known."}`;
+    op.description = `${describe(op)} The tool's body is the GraphQL variables object.${info.query ? "" : info.recoveredQuery ? " Persisted query: its text was found in the app's bundle (recoveredQuery); calls send only the hash." : " Persisted query: only the hash is known."}`;
     ops.push(op);
     exchangesOf.set(op, exs);
   }
@@ -295,6 +316,113 @@ export async function analyze(profile: SiteProfile, store: Store, runner: Runner
     }
   }
 
+  // ---- published OpenAPI/Swagger: captured, or found at the usual locations
+  if (opts.discoverSpecs !== false && runner) {
+    const origins = new Map<string, Set<string>>();
+    for (const e of rest) {
+      const o = new URL(e.url).origin;
+      if (!origins.has(o)) origins.set(o, new Set([""]));
+      if (apiBase(e.path) !== "/") origins.get(o)!.add(apiBase(e.path));
+    }
+    probing: for (const [origin, bases] of origins) {
+      if (published.some((p) => p.url.startsWith(origin))) continue;
+      for (const base of bases) {
+        for (const sp of SPEC_PATHS) {
+          const url = origin + base + sp;
+          try {
+            const res = await runner.send(profile, { method: "GET", url, headers: { accept: "application/json" } }, { authProfile: apFor(url), raw: true });
+            const doc = res.status === 200 ? asPublishedSpec(res.text) : null;
+            if (doc) {
+              published.push({ url, doc });
+              continue probing;
+            }
+          } catch (e) {
+            notes.push(`Spec discovery stopped at ${url}: ${(e as Error).message}`);
+            break probing;
+          }
+        }
+      }
+    }
+  }
+  for (const { url, doc } of published) {
+    fs.writeFileSync(path.join(sitePaths(profile.name).dir, `published-${new URL(url).host.replace(/[^\w.-]/g, "_")}.json`), JSON.stringify(doc, null, 1));
+    let deref = doc;
+    try {
+      deref = await SwaggerParser.dereference(structuredClone(doc), { dereference: { circular: "ignore" } });
+    } catch (e) {
+      notes.push(`Published spec ${url}: could not resolve all $refs (${(e as Error).message.slice(0, 200)}).`);
+    }
+    const pubOps = opsFromPublished(deref, url, (server, p) => profileIdFor(new URL(server).host, p));
+    const byKey = new Map(ops.map((o) => [opKey(o), o]));
+    let matched = 0;
+    for (const m of pubOps) {
+      const seen = byKey.get(opKey(m));
+      if (!seen) {
+        ops.push(m);
+        continue;
+      }
+      // the published contract wins; what only traffic knows is kept
+      matched++;
+      m.opId = seen.opId;
+      m.observed = seen.observed;
+      m.uiContext = seen.uiContext;
+      m.enabled = seen.enabled;
+      m.pagination ??= seen.pagination;
+      m.ifMatch ||= seen.ifMatch;
+      m.requestBody ??= seen.requestBody;
+      m.responses = { ...seen.responses, ...m.responses };
+      for (const p of seen.params) if (p.in === "query" && !m.params.some((x) => x.in === "query" && x.name === p.name)) m.params.push(p);
+      exchangesOf.set(m, exchangesOf.get(seen) ?? []);
+      const pv = pathValuesOf.get(seen);
+      if (pv) {
+        const names = m.params.filter((p) => p.in === "path").map((p) => p.name);
+        pathValuesOf.set(m, new Map([...pv.values()].map((v, i) => [names[i] ?? `p${i}`, v])));
+      }
+      ops[ops.indexOf(seen)] = m;
+    }
+    for (const m of pubOps) m.description = `${m.description} ${describe(m)}`.trim();
+    notes.push(`Published spec ${url}: ${pubOps.length} operations, ${matched} of them seen in traffic.`);
+  }
+
+  // ---- bundle: GraphQL operations never observed (sent as full query text; unverified, so off)
+  const gqlEndpoint = gqlCalls[0];
+  const knownGql = new Set(ops.map((o) => o.graphql?.operationName).filter(Boolean));
+  let bundleGql = 0;
+  if (gqlEndpoint) {
+    for (const [name, d] of bundle.graphql) {
+      if (knownGql.has(name) || d.type === "subscription") continue;
+      const mutation = d.type === "mutation";
+      const role = !mutation ? "action" : /^(delete|remove)/i.test(name) ? "delete" : /^(create|add|insert)/i.test(name) ? "create" : /^(update|edit|set|save|rename)/i.test(name) ? "update" : "action";
+      ops.push({
+        opId: `gql_${snake(name)}`.slice(0, 56),
+        method: "POST",
+        server: gqlEndpoint.server,
+        path: gqlEndpoint.path,
+        summary: `GraphQL ${d.type} ${name}`,
+        description: `Found in the app's JavaScript bundle, never observed in traffic. The tool's body is the GraphQL variables object.`,
+        params: [],
+        requestBody: { contentType: "application/json", schema: { type: "object" }, required: false },
+        responses: { "200": { description: "GraphQL response", contentType: "application/json" } },
+        crud: { resource: snake(name), role, action: snake(name), readOnly: !mutation },
+        authProfile: profileIdFor(gqlEndpoint.host, gqlEndpoint.path),
+        destructive: mutation && role !== "create" && role !== "update",
+        enabled: false,
+        observed: { samples: 0, firstSeen: null, lastSeen: null, statuses: [], source: "js-bundle" },
+        uiContext: [],
+        idFlow: [],
+        graphql: { operationName: name, operationType: d.type, query: d.text, persistedHash: null, transport: "POST" },
+      });
+      bundleGql++;
+    }
+  }
+  // ---- bundle: REST paths no operation covers (a static prefix of a known path counts as covered)
+  const known = ops.map((o) => o.path.replace(/\{[^}]+\}/g, "{}"));
+  const unseen = [...bundle.paths].filter((p) => {
+    const n = p.replace(/\{param\}/g, "{}");
+    return !known.some((k) => k === n || k.startsWith(`${n}/`));
+  }).sort();
+  if (scripts.length) fs.writeFileSync(path.join(sitePaths(profile.name).dir, "bundle-endpoints.json"), JSON.stringify({ unseenPaths: unseen, graphql: Object.fromEntries(bundle.graphql) }, null, 1));
+
   // ---- every operation has an auth profile
   for (const op of ops) {
     const host = new URL(op.server).host;
@@ -327,6 +455,19 @@ export async function analyze(profile: SiteProfile, store: Store, runner: Runner
       byRole: merged.reduce<Record<string, number>>((acc, o) => ((acc[o.crud.role] = (acc[o.crud.role] ?? 0) + 1), acc), {}),
       authProfiles: authProfiles.map((a) => ({ id: a.id, host: a.host, bearer: a.bearer ? `${a.bearer.scheme}${a.bearer.jwt ? " (JWT)" : ""}` : null, cookies: a.cookies.length, csrf: a.csrf ? `${a.csrf.header} via ${a.csrf.source}` : null, staticHeaders: Object.keys(a.staticHeaders), wireHeaders: a.wireHeaders })),
       skippedGroups: skipped,
+      ...(published.length ? { publishedSpecs: published.map((p) => p.url) } : {}),
+      ...(scripts.length
+        ? {
+            bundle: {
+              scripts: scripts.length,
+              graphqlDocuments: bundle.graphql.size,
+              graphqlAdded: bundleGql,
+              unseenPaths: unseen.slice(0, 50),
+              ...(unseen.length > 50 ? { more: `${unseen.length - 50} more in bundle-endpoints.json` } : {}),
+              hint: "unseenPaths are named in the app's code but never called: try them with api_request (GET) or capture the views that use them.",
+            },
+          }
+        : {}),
       notes,
       specPath: written.path,
       specValidation: written.validationError ?? "valid OpenAPI 3.1",

@@ -81,6 +81,20 @@ export function staticTools(app: App): ToolDef[] {
     },
     { name: "capture_stop", description: "Stop recording; returns call counts per endpoint.", inputSchema: obj({ site }), annotations: LOCAL_WRITE, handler: (a) => app.captureStop(a) },
     {
+      name: "capture_list",
+      description: "List the site's recorded captures (id, label, source, when, how many exchanges).",
+      inputSchema: obj({ site }),
+      annotations: RO,
+      handler: (a) => app.captureList(a),
+    },
+    {
+      name: "capture_drop",
+      description: "Delete captures and their recorded traffic, e.g. ones from an older version of the API whose shapes should no longer shape the schemas. Without confirm: true it only lists what would go.",
+      inputSchema: obj({ site, captureIds: { type: "array", items: { type: "integer" }, minItems: 1 }, confirm: { type: "boolean" } }, ["captureIds"]),
+      annotations: { ...LOCAL_WRITE, destructiveHint: true, idempotentHint: true },
+      handler: (a) => app.captureDrop(a),
+    },
+    {
       name: "capture_import_har",
       description: "Load a DevTools HAR export into the site's traffic store (fallback when no browser can be attached). All hosts are kept like a capture; secrets are redacted.",
       inputSchema: obj({ site, path: { type: "string", description: "Absolute path to the .har file" } }, ["path"]),
@@ -89,13 +103,14 @@ export function staticTools(app: App): ToolDef[] {
     },
     {
       name: "learn_analyze",
-      description: "Turn captured traffic on the site's apiHosts into operations (path templates, schemas, auth, CRUD roles) and write the site's draft OpenAPI spec. Keeps review decisions from an earlier spec. Change apiHosts and re-run to learn other recorded hosts.",
+      description: "Turn captured traffic on the site's apiHosts into operations (path templates, schemas, auth, CRUD roles) and write the site's draft OpenAPI spec. Also merges a published OpenAPI/Swagger spec if one is found, and scans the recorded JavaScript bundles for endpoints and GraphQL documents never called (bundle.unseenPaths). Keeps review decisions from an earlier spec. Change apiHosts and re-run to learn other recorded hosts.",
       inputSchema: obj({
         site,
         fetchMetadata: { type: "boolean", description: "Fetch OData $metadata when not captured (default true)" },
         introspect: { type: "boolean", description: "Try GraphQL introspection (default false)" },
         minimizeHeaders: { type: "boolean", description: "Replay one safe GET per host to find the minimal header set (default false)" },
         includeNoise: { type: "boolean", description: "Also learn analytics/telemetry-looking calls on the API hosts (default false)" },
+        discoverSpecs: { type: "boolean", description: "Request /openapi.json, /swagger.json, /v3/api-docs and similar once per API origin and merge a published spec (default true)" },
       }),
       annotations: { ...LOCAL_WRITE, openWorldHint: true },
       handler: (a) => app.learnAnalyze(a),

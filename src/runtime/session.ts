@@ -37,6 +37,24 @@ interface TokenCandidate {
   score: number;
 }
 
+/**
+ * Cookies of the site's own hosts only. The browser holds others (the identity provider; in cdp
+ * mode every site the user visits), and their tokens must never be sent to this site's API.
+ */
+export async function siteCookies(sb: SiteBrowser) {
+  const hosts = [sb.profile.startUrl, ...sb.profile.apiHosts.map((h) => `http://${h}`)].map((u) => {
+    try {
+      return new URL(u).hostname;
+    } catch {
+      return "";
+    }
+  });
+  return (await sb.ctx.cookies().catch(() => [])).filter((c) => {
+    const d = c.domain.replace(/^\./, "");
+    return hosts.some((h) => h && (h === d || h.endsWith(`.${d}`) || d.endsWith(`.${h}`)));
+  });
+}
+
 export class SessionManager {
   private csrf = new Map<string, string>();
 
@@ -72,7 +90,7 @@ export class SessionManager {
         .catch(() => []);
       found.push(...fromStorage);
     }
-    for (const c of await sb.ctx.cookies().catch(() => [])) for (const t of c.value.match(JWT_RE) ?? []) found.push({ k: `cookie:${c.name}`, t });
+    for (const c of await siteCookies(sb)) for (const t of c.value.match(JWT_RE) ?? []) found.push({ k: `cookie:${c.name}`, t });
     const now = Date.now() / 1000;
     return found
       .map(({ k, t }) => {
@@ -115,7 +133,7 @@ export class SessionManager {
     const cached = this.csrf.get(key);
     if (cached) return { header, value: cached };
     let value: string | null = sb.wire.get(`${host}|${header}`)?.value ?? null;
-    if (!value && ap?.csrf?.cookieName) value = (await sb.ctx.cookies()).find((c) => c.name === ap.csrf!.cookieName)?.value ?? null;
+    if (!value && ap?.csrf?.cookieName) value = (await siteCookies(sb)).find((c) => c.name === ap.csrf!.cookieName)?.value ?? null;
     const learnedHandshake = ap?.csrf?.source === "handshake" || !ap?.csrf;
     if (!value && learnedHandshake) value = await handshake(ap?.csrf?.fetchUrl || fallbackUrl, header);
     if (!value && ap?.csrf) {
@@ -162,7 +180,7 @@ export class SessionManager {
     const sb = this.browsers.current(profile.name);
     if (!sb) return { browserOpen: false };
     const page = sb.ctx.pages().find((p) => !p.isClosed());
-    const cookies = await sb.ctx.cookies().catch(() => []);
+    const cookies = await siteCookies(sb);
     const now = Date.now() / 1000;
     const tokens = await this.storageTokens(sb, page ?? null);
     const best = tokens[0];

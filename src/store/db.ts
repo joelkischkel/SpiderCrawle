@@ -1,7 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Exchange } from "../types.js";
+
+export interface ExchangeFilter {
+  captureId?: number;
+  hosts?: string[];
+  method?: string;
+  ids?: number[];
+  /** Only the JavaScript bundles kept for the bundle scan (default: everything else). */
+  scripts?: boolean;
+}
+
+export type ExchangeRef = Pick<Exchange, "method" | "host" | "path" | "url" | "status" | "uiContext"> & { id: number };
 
 /** One SQLite database per site holding captured (already redacted) exchanges. */
 export class Store {
@@ -83,12 +94,24 @@ export class Store {
     return Number(r.lastInsertRowid);
   }
 
-  exchanges(captureId?: number): Exchange[] {
-    const rows = (
-      captureId == null
-        ? this.db.prepare("SELECT * FROM exchanges ORDER BY ts, id").all()
-        : this.db.prepare("SELECT * FROM exchanges WHERE capture_id = ? ORDER BY ts, id").all(captureId)
-    ) as any[];
+  /** WHERE clause for a filter. Scripts (kept for the bundle scan) are left out unless asked for. */
+  private where(f: ExchangeFilter): { sql: string; args: SQLInputValue[] } {
+    const cond: string[] = [f.scripts ? "resource_type = 'script'" : "resource_type != 'script'"];
+    const args: SQLInputValue[] = [];
+    const inList = (col: string, vals: SQLInputValue[]) => {
+      cond.push(vals.length ? `${col} IN (${vals.map(() => "?").join(",")})` : "0");
+      args.push(...vals);
+    };
+    if (f.captureId != null) inList("capture_id", [f.captureId]);
+    if (f.hosts) inList("host", f.hosts);
+    if (f.method) inList("method", [f.method]);
+    if (f.ids) inList("id", f.ids);
+    return { sql: cond.join(" AND "), args };
+  }
+
+  exchanges(f: ExchangeFilter = {}): Exchange[] {
+    const w = this.where(f);
+    const rows = this.db.prepare(`SELECT * FROM exchanges WHERE ${w.sql} ORDER BY ts, id`).all(...w.args) as any[];
     return rows.map((r) => ({
       id: r.id,
       captureId: r.capture_id,
@@ -109,6 +132,39 @@ export class Store {
       uiContext: r.ui_context,
       resourceType: r.resource_type,
     }));
+  }
+
+  /** The same rows without headers and bodies: cheap enough to scan the whole store. */
+  index(f: ExchangeFilter = {}): ExchangeRef[] {
+    const w = this.where(f);
+    return this.db.prepare(`SELECT id, method, host, path, url, status, ui_context AS uiContext FROM exchanges WHERE ${w.sql} ORDER BY ts, id`).all(...w.args) as any[];
+  }
+
+  hosts(): string[] {
+    return (this.db.prepare("SELECT DISTINCT host FROM exchanges").all() as any[]).map((r) => r.host);
+  }
+
+  hasScript(url: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM exchanges WHERE resource_type = 'script' AND url = ? LIMIT 1").get(url);
+  }
+
+  captures(): { id: number; label: string | null; source: string; started: number; stopped: number | null; exchanges: number }[] {
+    return this.db
+      .prepare("SELECT c.id, c.label, c.source, c.started, c.stopped, COUNT(e.id) AS exchanges FROM captures c LEFT JOIN exchanges e ON e.capture_id = c.id GROUP BY c.id ORDER BY c.id")
+      .all() as any[];
+  }
+
+  /** Delete captures and their exchanges; returns how many exchanges went. */
+  dropCaptures(ids: number[]): number {
+    const marks = ids.map(() => "?").join(",");
+    const n = Number(this.db.prepare(`DELETE FROM exchanges WHERE capture_id IN (${marks})`).run(...ids).changes);
+    this.db.prepare(`DELETE FROM captures WHERE id IN (${marks})`).run(...ids);
+    try {
+      this.db.exec("VACUUM");
+    } catch {
+      /* busy (a capture is writing): the space is reused later anyway */
+    }
+    return n;
   }
 
   count(): number {

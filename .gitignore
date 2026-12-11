@@ -4,5 +4,7 @@ sites/*/traffic.db*
 sites/*/browser-profile/
 sites/*/audit.log
 sites/*/graphql-schema.json
+sites/*/published-*.json
+sites/*/bundle-endpoints.json
 test-sites/
 *.log

@@ -12,6 +12,13 @@ import { Store } from "../store/db.js";
 import type { Operation, SiteProfile, SiteSpec } from "../types.js";
 
 const OP_ID = /^[a-z0-9_]{1,56}$/;
+const safeDecode = (s: string) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+};
 // ponytail: label heuristic for UI controls that destroy data or spend money; a miss means one click goes through unconfirmed.
 const RISKY_CLICK = /\b(delete|remove|destroy|discard|erase|purge|revoke|deactivate|terminate|pay|purchase|buy|place order|checkout)\b/i;
 
@@ -179,7 +186,8 @@ export class App {
     const cap = sb.capture;
     sb.capture = null;
     cap.store.stopCapture(cap.id);
-    const exs = cap.store.exchanges(cap.id);
+    const exs = cap.store.index({ captureId: cap.id });
+    const scripts = cap.store.index({ captureId: cap.id, scripts: true }).length;
     cap.store.close();
     const { apiHosts } = loadProfile(site);
     const otherHosts = new Map<string, number>();
@@ -205,8 +213,37 @@ export class App {
       endpoints: [...counts.entries()].sort((x, y) => y[1].n - x[1].n).map(([endpoint, c]) => ({ endpoint, calls: c.n, statuses: [...c.statuses], ui: [...c.ui].slice(0, 3) })),
       ...(otherHosts.size ? { otherHosts: [...otherHosts.entries()].sort((x, y) => y[1] - x[1]).slice(0, 20).map(([host, calls]) => ({ host, calls })) } : {}),
       ...(noise ? { noiseCalls: noise } : {}),
+      ...(scripts ? { scriptsKept: scripts } : {}),
       next: "Run learn_analyze to build the spec. Everything was recorded: to learn otherHosts too, add them with site_configure(apiHosts); to learn noiseCalls (analytics/telemetry paths), pass includeNoise: true.",
     };
+  }
+
+  captureList(a: { site?: string }) {
+    const site = this.site(a.site);
+    const running = this.browsers.current(site)?.capture?.id;
+    if (!fs.existsSync(sitePaths(site).db)) return { site, captures: [] };
+    const store = new Store(sitePaths(site).db);
+    try {
+      const iso = (t: number | null) => (t ? new Date(t).toISOString() : null);
+      return { site, captures: store.captures().map((c) => ({ ...c, started: iso(c.started), stopped: iso(c.stopped), ...(c.id === running ? { running: true } : {}) })) };
+    } finally {
+      store.close();
+    }
+  }
+
+  captureDrop(a: { site?: string; captureIds: number[]; confirm?: boolean }) {
+    const site = this.site(a.site);
+    if (a.captureIds.includes(this.browsers.current(site)?.capture?.id ?? -1)) throw new UserError("That capture is still running. Stop it with capture_stop first.", "capturing");
+    const store = new Store(sitePaths(site).db);
+    try {
+      const drop = store.captures().filter((c) => a.captureIds.includes(c.id));
+      if (!drop.length) throw new UserError(`No captures ${a.captureIds.join(", ")} for ${site}. See capture_list.`, "unknown_capture");
+      if (!a.confirm) return { site, needsConfirm: true, message: "This deletes the recorded traffic for good. Call again with confirm: true.", captures: drop };
+      const exchanges = store.dropCaptures(drop.map((c) => c.id));
+      return { site, dropped: drop.map((c) => c.id), exchangesDeleted: exchanges, next: "Run learn_analyze again: schemas are rebuilt from the remaining traffic. Operations seen only in the dropped captures stay in the spec with their review state." };
+    } finally {
+      store.close();
+    }
   }
 
   captureImportHar(a: { site?: string; path: string }) {
@@ -278,7 +315,7 @@ export class App {
 
   // ---------------------------------------------------------------- learn & review
 
-  async learnAnalyze(a: { site?: string; fetchMetadata?: boolean; introspect?: boolean; minimizeHeaders?: boolean; includeNoise?: boolean }) {
+  async learnAnalyze(a: { site?: string; fetchMetadata?: boolean; introspect?: boolean; minimizeHeaders?: boolean; includeNoise?: boolean; discoverSpecs?: boolean }) {
     const profile = this.profile(a.site);
     const store = new Store(sitePaths(profile.name).db);
     try {
@@ -332,10 +369,13 @@ export class App {
         const t = j !== undefined ? JSON.stringify(j) : s;
         return t.length > 1500 ? t.slice(0, 1500) + "…" : t;
       };
-      return store
-        .exchanges()
-        .filter((e) => e.host === host && e.method === op.method && (re.test(decodeURIComponent(e.path)) || re.test(e.path)))
+      const ids = store
+        .index({ hosts: [host], method: op.method })
+        .filter((e) => re.test(safeDecode(e.path)) || re.test(e.path))
         .slice(-2)
+        .map((e) => e.id);
+      return store
+        .exchanges({ ids })
         .map((e) => ({
           url: e.url,
           status: e.status,
@@ -355,9 +395,9 @@ export class App {
     const site = this.site(a.site);
     const spec = this.requireSpec(site);
     const changed: string[] = [];
-    for (const id of a.opIds) {
-      const op = this.op(site, id);
-      if (op.enabled !== a.enabled) changed.push(id);
+    // look every id up before changing any, so a bad id changes nothing
+    for (const op of a.opIds.map((id) => this.op(site, id))) {
+      if (op.enabled !== a.enabled) changed.push(op.opId);
       op.enabled = a.enabled;
     }
     await this.saveSpec(spec);
@@ -470,7 +510,7 @@ export class App {
       enabled: op.enabled,
       params: op.params.map((p) => ({ name: p.name, in: p.in, required: p.required, schema: p.schema, ...(p.description ? { description: p.description } : {}) })),
       ...(op.requestBody ? { body: { contentType: op.requestBody.contentType, required: op.requestBody.required, schema: op.requestBody.schema, example: example(op.requestBody.schema) } } : {}),
-      ...(op.graphql ? { graphql: { operationType: op.graphql.operationType, query: op.graphql.query, body: "the variables object" } } : {}),
+      ...(op.graphql ? { graphql: { operationType: op.graphql.operationType, query: op.graphql.query, ...(op.graphql.recoveredQuery ? { recoveredQuery: op.graphql.recoveredQuery } : {}), body: "the variables object" } } : {}),
       ...(ok?.[1].schema ? { responseSchema: ok[1].schema } : {}),
       ...(op.pagination ? { pagination: op.pagination } : {}),
       ...(op.idFlow.length ? { idFlow: op.idFlow } : {}),

@@ -72,7 +72,44 @@ const METADATA = `<?xml version="1.0" encoding="utf-8"?>
   </edmx:DataServices>
 </edmx:Edmx>`;
 
-const APP_HTML = `<!doctype html><html><head><title>Mock Orders</title><meta name="csrf-hint" content="none"></head><body>
+/** The app's bundle: names endpoints and GraphQL documents the UI never calls during the test. */
+const APP_JS = `window.API = {
+  invoicePdf: (id) => \`/api/v1/invoices/\${id}/pdf\`,
+  orders: "/api/v1/orders",
+  orderLines: (id) => "/api/v1/orders/" + id + "/lines",
+};
+const err = "query timeout {" + "see logs }";
+window.STATS = "query DashboardStats { stats { orders revenue } }";
+window.ARCHIVE = "mutation ArchiveCustomer($id: ID!) {\\n  archiveCustomer(id: $id) { id ...CustomerBits }\\n}\\nfragment CustomerBits on Customer { name email }";
+`;
+
+/** Published like springdoc does, unauthenticated, with a circular schema (Note.replies). */
+const PUBLISHED = {
+  openapi: "3.0.3",
+  info: { title: "Mock orders", version: "1" },
+  servers: [{ url: "/api/v1" }],
+  paths: {
+    "/orders": { get: { operationId: "listOrders", summary: "List orders, newest first", responses: { "200": { description: "ok", content: { "application/json": { schema: { $ref: "#/components/schemas/OrderPage" } } } } } } },
+    "/orders/{id}/notes": {
+      get: {
+        operationId: "listOrderNotes",
+        summary: "Notes on an order",
+        parameters: [{ name: "id", in: "path", required: true, schema: { type: "integer" } }],
+        responses: { "200": { description: "ok", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/Note" } } } } } },
+      },
+    },
+    "/orders/{id}/archive": { post: { operationId: "archiveOrder", summary: "Archive an order", parameters: [{ name: "id", in: "path", required: true, schema: { type: "integer" } }], responses: { "204": { description: "archived" } } } },
+  },
+  components: {
+    schemas: {
+      Order: { type: "object", properties: { id: { type: "integer" }, customer: { type: "string" } } },
+      OrderPage: { type: "object", properties: { items: { type: "array", items: { $ref: "#/components/schemas/Order" } }, total: { type: "integer" } } },
+      Note: { type: "object", properties: { text: { type: "string" }, replies: { type: "array", items: { $ref: "#/components/schemas/Note" } } } },
+    },
+  },
+};
+
+const APP_HTML = `<!doctype html><html><head><title>Mock Orders</title><meta name="csrf-hint" content="none"><script src="/static/app.js"></script></head><body>
 <h1>Orders</h1>
 <button id="load">Load orders</button>
 <button id="create">New order</button>
@@ -142,6 +179,8 @@ token();
 // on load, like real apps: a protobuf call, telemetry, and a call to another host
 fetch('/bin/feed', { method: 'POST', headers: { 'Content-Type': 'application/x-protobuf' }, body: new Uint8Array([0x0a, 0x02, 0x08, 0x01, 0x00, 0xff]) });
 fetch('/t/events', { method: 'POST', body: '{"e":"view"}' });
+// a persisted query: only the hash goes over the wire, its text is in app.js
+token().then((t) => fetch('/graphql', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + t }, body: JSON.stringify({ operationName: 'DashboardStats', variables: {}, extensions: { persistedQuery: { version: 1, sha256Hash: '5e1f00d' } } }) }));
 fetch('http://localhost:' + location.port + '/t/ping', { mode: 'no-cors' });
 </script></body></html>`;
 
@@ -185,6 +224,11 @@ export async function startMockSite(state = newState()) {
     }
     if (url.pathname === "/favicon.ico") return void res.writeHead(404).end();
     if (url.pathname.startsWith("/t/")) return void res.writeHead(204).end();
+    if (url.pathname === "/static/app.js") {
+      res.writeHead(200, { "content-type": "application/javascript" });
+      return res.end(APP_JS);
+    }
+    if (url.pathname === "/v3/api-docs") return json(200, PUBLISHED);
     if (url.pathname === "/bin/feed") {
       // protobuf-like bytes with a token inside: binary bodies must be stored as bytes, the JWT blanked
       res.writeHead(200, { "content-type": "application/x-protobuf" });
@@ -223,6 +267,7 @@ export async function startMockSite(state = newState()) {
       if (!auth || !state.tokens.has(auth)) return json(401, { errors: [{ message: "unauthorized" }] });
       const b = JSON.parse(raw || "{}");
       if (b.operationName === "GetCustomer") return json(200, { data: { customer: state.customer } });
+      if (b.operationName === "DashboardStats") return json(200, { data: { stats: { orders: state.orders.size, revenue: 234.5 } } });
       if (b.operationName === "UpdateCustomer") {
         state.customer.name = b.variables.name;
         return json(200, { data: { updateCustomer: { id: state.customer.id, name: state.customer.name } } });

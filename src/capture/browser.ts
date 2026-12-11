@@ -6,13 +6,15 @@ import type { SiteProfile } from "../types.js";
 import { isSecretHeader, redactHeaders, redactUrl, storeBody } from "./redact.js";
 
 const RESPONSE_CAP = 1_000_000;
+/** Bundles are large; they are kept whole (once per URL) for the bundle scan. */
+const SCRIPT_CAP = 10_000_000;
 
-const STATIC = new Set(["stylesheet", "image", "media", "font", "script", "texttrack", "manifest"]);
+const STATIC = new Set(["stylesheet", "image", "media", "font", "texttrack", "manifest"]);
 
 /**
  * What a capture records: every request on any host except static assets and page loads, so
  * learn_analyze can change scope (API hosts, noise) later without capturing again. Form POSTs
- * (document) are kept.
+ * (document) are kept, and scripts, which learn_analyze scans for endpoints never called.
  */
 export const capturable = (resourceType: string, method: string) => !STATIC.has(resourceType) && !(resourceType === "document" && method.toUpperCase() === "GET");
 
@@ -134,6 +136,9 @@ export class SiteBrowser {
     }
     const cap = this.capture;
     if (!cap || this.suppress > 0) return;
+    const script = req.resourceType() === "script";
+    if (script && cap.store.hasScript(redactUrl(req.url()))) return;
+    const limit = script ? SCRIPT_CAP : RESPONSE_CAP;
     const res = await req.response();
     let page: Page | null = null;
     try {
@@ -148,7 +153,7 @@ export class SiteBrowser {
     }
     const respHeaders = res ? await res.allHeaders() : {};
     const reqBody = storeBody(req.postDataBuffer(), headers["content-type"] ?? "");
-    const respBody = storeBody(buf?.subarray(0, RESPONSE_CAP), respHeaders["content-type"] ?? "");
+    const respBody = storeBody(buf?.subarray(0, limit), respHeaders["content-type"] ?? "");
     cap.store.insertExchange({
       captureId: cap.id,
       ts: Date.now(),
@@ -163,7 +168,7 @@ export class SiteBrowser {
       respHeaders: redactHeaders(respHeaders),
       respBody: respBody.body,
       respBinary: respBody.binary,
-      respTruncated: !!buf && buf.length > RESPONSE_CAP,
+      respTruncated: !!buf && buf.length > limit,
       pageUrl: page ? redactUrl(page.url()) : null,
       uiContext: ui && Date.now() - ui.ts < 8000 ? ui.text : null,
       resourceType: req.resourceType(),

@@ -41,6 +41,7 @@ export function createServer(app: App): Server {
   const server = new Server({ name: "web-api-bridge", version: "0.1.0" }, { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS });
   const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
   let cache: { tools: ToolDef[]; byName: Map<string, ToolDef> } | null = null;
+  const validators = new WeakMap<ToolDef, ((a: unknown) => boolean) & { errors?: any } | null>();
   const tools = () => {
     if (!cache) {
       const list = buildTools(app);
@@ -58,11 +59,15 @@ export function createServer(app: App): Server {
     const tool = tools().byName.get(req.params.name);
     if (!tool) return { isError: true, content: [{ type: "text", text: `Unknown tool ${req.params.name}. The tool list may have changed; list tools again.` }] };
     const args = req.params.arguments ?? {};
-    let validate;
-    try {
-      validate = ajv.compile(tool.inputSchema);
-    } catch {
-      validate = null;
+    let validate = validators.get(tool);
+    if (validate === undefined) {
+      try {
+        validate = ajv.compile(tool.inputSchema);
+        ajv.removeSchema(tool.inputSchema); // tools are rebuilt on every spec change; don't pile them up
+      } catch {
+        validate = null;
+      }
+      validators.set(tool, validate);
     }
     if (validate && !validate(args)) return { isError: true, content: [{ type: "text", text: `Invalid arguments: ${ajv.errorsText(validate.errors)}` }] };
     try {
@@ -121,10 +126,14 @@ async function main() {
   const token = process.env.WAB_HTTP_TOKEN;
   if (!token && !["127.0.0.1", "localhost", "::1"].includes(host)) throw new Error("Set WAB_HTTP_TOKEN before binding to a non-loopback address.");
   const sessions = new Map<string, StreamableHTTPServerTransport>();
+  // Without a token, only loopback names are accepted: a web page that rebinds its own domain to
+  // 127.0.0.1 (DNS rebinding) sends its own Host header and is refused.
+  const loopbackHosts = new Set(["127.0.0.1", "localhost", "[::1]"].map((h) => `${h}:${port}`));
   http
     .createServer(async (req, res) => {
       if (!req.url?.startsWith("/mcp")) return void res.writeHead(404).end();
       if (token && req.headers.authorization !== `Bearer ${token}`) return void res.writeHead(401).end();
+      if (!token && !loopbackHosts.has(req.headers.host ?? "")) return void res.writeHead(403).end("Invalid Host header");
       const sid = req.headers["mcp-session-id"] as string | undefined;
       let transport = sid ? sessions.get(sid) : undefined;
       let body: unknown;

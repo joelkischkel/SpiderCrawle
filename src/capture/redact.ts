@@ -114,7 +114,7 @@ export function redactBody(body: string | null, contentType = ""): string | null
       /* not JSON after all */
     }
   }
-  if (contentType.includes("x-www-form-urlencoded") || (/^[\w.%-]+=[^&]*(&[\w.%-]+=[^&]*)*$/.test(trimmed) && trimmed.length < 100_000)) {
+  if (contentType.includes("x-www-form-urlencoded") || (trimmed.length < 100_000 && /^[\w.%-]+=[^&]*(&[\w.%-]+=[^&]*)*$/.test(trimmed))) {
     const p = new URLSearchParams(body);
     for (const [k] of p) if (isSecretKey(k)) p.set(k, REDACTED);
     return redactString(p.toString());

@@ -8,7 +8,13 @@ import { redactBody, redactHeaders, redactUrl, storeBody } from "../src/capture/
 import { inScope } from "../src/learn/analyze.js";
 import { Store } from "../src/store/db.js";
 import { mapCrud, opIdFor } from "../src/learn/crud.js";
-import { parseMetadata } from "../src/learn/protocols.js";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { scanBundle } from "../src/learn/bundle.js";
+import { operationTypeOf, opsFromPublished, parseMetadata } from "../src/learn/protocols.js";
+import { Runner } from "../src/runtime/runner.js";
+import { sendDirect } from "../src/runtime/executor.js";
+import { siteCookies } from "../src/runtime/session.js";
 import { inferSchema } from "../src/learn/schema.js";
 import { applyVariance, joinSegs, templatePath } from "../src/learn/template.js";
 import { buildRequest, formatODataLiteral } from "../src/runtime/executor.js";
@@ -110,8 +116,10 @@ test("mapCrud maps verbs, resources, actions and risk", () => {
   const rel = g("POST", ["", "api", "orders", "{orderId}", "release"]);
   assert.equal(opIdFor(rel), "orders_release");
   assert.equal(rel.destructive, true);
+  // only GET/HEAD are reads: read-sounding POSTs need the write switch, but not confirm
   const search = g("POST", ["", "api", "search"]);
-  assert.equal(search.readOnly, true);
+  assert.deepEqual([search.readOnly, search.destructive], [false, false]);
+  for (const verb of ["resolve", "checkOut", "loadAndApprove"]) assert.equal(g("POST", ["", "api", "tickets", "{ticketId}", verb]).readOnly, false, verb);
   assert.equal(opIdFor(g("GET", ["", "api", "orders", "{orderId}", "lines"], [ex("GET", "/x", undefined, [{ a: 1 }])])), "order_lines_list");
   assert.equal(opIdFor(g("POST", ["", "api", "posts"])), "posts_create");
 });
@@ -195,4 +203,79 @@ test("Store upgrades a traffic.db from before binary bodies", () => {
   assert.equal(a.reqBinary, false);
   assert.equal(b.reqBinary, true);
   assert.equal(b.respBinary, false);
+});
+
+test("operationTypeOf: persisted queries of unknown type count as mutations", () => {
+  assert.equal(operationTypeOf(null, "DashboardStats"), "mutation");
+  assert.equal(operationTypeOf(null, "PublishPost"), "mutation");
+  assert.equal(operationTypeOf(null, "GetStats"), "query");
+  assert.equal(operationTypeOf(null, "listOrders"), "query");
+  assert.equal(operationTypeOf(null, "PublishPost", "GET"), "query", "servers refuse mutations over GET");
+  assert.equal(operationTypeOf("query A { a }", "PublishPost"), "query", "text wins");
+});
+
+test("scanBundle finds API paths and GraphQL documents with their fragments", () => {
+  const src = [
+    'const a = `/api/v2/invoices/${id}/pdf`, b = "/api/v2/orders/", c = "/settings/profile", d = "/api/logo.png";',
+    'fetch("https://app.example.com/api/v2/users?x=1");',
+    'const q = "query Me { me { ...U } }", f = "fragment U on User { id ...V }", g = "fragment V on User { name }";',
+    'throw new Error("query timeout {" + x + "}");',
+  ].join("\n");
+  const r = scanBundle(src, new Set(["/api"]));
+  assert.deepEqual([...r.paths].sort(), ["/api/v2/invoices/{param}/pdf", "/api/v2/orders", "/api/v2/users"]);
+  assert.deepEqual([...r.graphql.keys()], ["Me"]);
+  const me = r.graphql.get("Me")!.text;
+  assert.ok(me.includes("fragment U on User") && me.includes("fragment V on User"), me);
+});
+
+test("opsFromPublished reads Swagger 2 (basePath, body and form parameters)", () => {
+  const doc = {
+    swagger: "2.0",
+    host: "api.example.com",
+    basePath: "/v1",
+    paths: {
+      "/pets": { get: { summary: "List pets", parameters: [{ name: "limit", in: "query", type: "integer" }], responses: { "200": { description: "ok", schema: { type: "array", items: { type: "object" } } } } }, post: { parameters: [{ name: "pet", in: "body", required: true, schema: { type: "object", properties: { name: { type: "string" } } } }], responses: { "201": { description: "made" } } } },
+      "/pets/{petId}/photo": { post: { consumes: ["multipart/form-data"], parameters: [{ name: "file", in: "formData", type: "file", required: true }], responses: { "200": { description: "ok" } } } },
+    },
+  };
+  const ops = opsFromPublished(doc, "https://app.example.com/v2/api-docs", () => "ap");
+  const byId = Object.fromEntries(ops.map((o) => [o.opId, o]));
+  assert.equal(byId.pets_list.server, "https://api.example.com");
+  assert.equal(byId.pets_list.path, "/v1/pets");
+  assert.equal(byId.pets_list.params[0].schema.type, "integer");
+  assert.equal(byId.pets_list.enabled, true);
+  assert.equal(byId.pets_create.requestBody?.schema.properties.name.type, "string");
+  const photo = ops.find((o) => o.path === "/v1/pets/{petId}/photo")!;
+  assert.equal(photo.requestBody?.contentType, "multipart/form-data");
+  assert.deepEqual(photo.params.map((p) => p.name), ["petId"], "undeclared path parameter added");
+  assert.equal(photo.enabled, false);
+});
+
+test("validators are compiled once per schema and Ajv keeps none of them", () => {
+  const r: any = new Runner(null as any, null as any);
+  const op: any = { opId: "x", observed: { samples: 1 }, responses: { "200": { schema: { type: "object", properties: { a: { type: "string" } } } } } };
+  const before = r.ajv._cache.size;
+  for (let i = 0; i < 50; i++) r.shape({ name: "unit", maxResultChars: 40_000 }, op, { method: "GET", url: "http://h/x" }, { status: 200, headers: { "content-type": "application/json" }, text: '{"a":"b"}' }, 0);
+  assert.equal(r.ajv._cache.size - before, 0);
+});
+
+test("sendDirect gives up after its timeout", async () => {
+  const server = http.createServer(() => {}); // never answers
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/slow`;
+  const sb: any = { ctx: { cookies: async () => [] }, appPage: async () => ({ evaluate: async () => "ua" }) };
+  try {
+    const t0 = Date.now();
+    await assert.rejects(sendDirect(sb, { startUrl: url } as any, { method: "GET", url, headers: {} }, { credentials: "omit", timeoutMs: 200 }), (e: any) => e.code === "timeout");
+    assert.ok(Date.now() - t0 < 5000);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("siteCookies keeps only the site's own cookies", async () => {
+  const cookies = ["app.example.com", ".example.com", "api.example.com", "login.microsoftonline.com", ".google.com", "example.com.evil.net"].map((domain) => ({ name: domain, value: "v", domain }));
+  const sb: any = { profile: { startUrl: "https://app.example.com/", apiHosts: ["app.example.com", "api.example.com"] }, ctx: { cookies: async () => cookies } };
+  assert.deepEqual((await siteCookies(sb)).map((c) => c.domain), ["app.example.com", ".example.com", "api.example.com"]);
 });

@@ -48,7 +48,8 @@ export function relax(schema: JSONSchema, dropRequired = false): JSONSchema {
 export class Runner {
   readonly limiter = new RateLimiter();
   private ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
-  private compiled = new WeakMap<object, any>();
+  /** Keyed by the spec's own schema object (relax() makes a new one each time). */
+  private compiled = [new WeakMap<object, any>(), new WeakMap<object, any>()];
 
   constructor(
     public browsers: BrowserManager,
@@ -57,15 +58,19 @@ export class Runner {
     addFormats(this.ajv);
   }
 
-  private validator(schema: JSONSchema) {
-    let v = this.compiled.get(schema);
+  /** Validator for a relaxed copy of schema (dropRequired for request bodies). */
+  private validator(schema: JSONSchema, dropRequired = false) {
+    const cache = this.compiled[dropRequired ? 1 : 0];
+    let v = cache.get(schema);
     if (!v) {
+      const relaxed = relax(schema, dropRequired);
       try {
-        v = this.ajv.compile(schema);
+        v = this.ajv.compile(relaxed);
+        this.ajv.removeSchema(relaxed); // Ajv would otherwise hold every schema it ever compiled
       } catch {
         v = () => true;
       }
-      this.compiled.set(schema, v);
+      cache.set(schema, v);
     }
     return v;
   }
@@ -153,7 +158,7 @@ export class Runner {
   async callOperation(profile: SiteProfile, spec: SiteSpec, op: Operation, args: CallArgs, opts: CallOptions = {}) {
     checkOperation(profile, op);
     if (op.requestBody && args.body !== undefined && !opts.skipValidation && !op.graphql) {
-      const v = this.validator(relax(op.requestBody.schema, true));
+      const v = this.validator(op.requestBody.schema, true);
       if (!v(args.body)) throw new UserError(`Body does not match ${op.opId}'s learned schema: ${this.ajv.errorsText(v.errors, { dataVar: "body" })}. Fix it, or pass skipValidation: true if the schema is too narrow.`, "invalid_body");
     }
     const req = buildRequest(op, args);
@@ -200,7 +205,7 @@ export class Runner {
     let drift: string[] | undefined;
     const schema = op.responses?.[String(res.status)]?.schema;
     if (parsed !== undefined && schema && op.observed?.samples) {
-      const v = this.validator(relax(schema));
+      const v = this.validator(schema);
       if (!v(parsed)) drift = (v.errors ?? []).slice(0, 5).map((e: any) => `${e.instancePath || "(root)"} ${e.message}`);
     }
     let nextPage: unknown;

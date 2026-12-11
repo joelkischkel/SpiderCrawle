@@ -97,10 +97,13 @@ export function mapCrud(g: Group, siblings: Set<string>, commonPrefix: number): 
     } else if (m === "DELETE") {
       info = { resource: resourceOf(lastWord, nested ? parentWord : undefined), role: "delete", readOnly: false, destructive: true };
     } else {
-      // RPC-style action: POST /orders/{id}/release, POST /api/releaseOrder, POST /search
+      // RPC-style action: POST /orders/{id}/release, POST /api/releaseOrder, POST /search.
+      // Only GET/HEAD are reads: a read-sounding verb (search, resolve, check-out) still needs the
+      // write switch, but skips confirm.
       const resource = parentWord ? resourceOf(parentWord) : resourceOf(lastWord);
-      const readOnly = READ_ACTION.test(lastWord) && !/create|update|delete|remove|save|submit|insert|upsert/i.test(lastWord);
-      info = { resource, role: "action", action: snake(lastWord), readOnly, destructive: !readOnly };
+      const readVerb = READ_ACTION.test(lastWord) && !/create|update|delete|remove|save|submit|insert|upsert/i.test(lastWord);
+      const read = m === "GET" || m === "HEAD";
+      info = { resource, role: "action", action: snake(lastWord), readOnly: read, destructive: !read && !readVerb };
     }
   }
   if (bulk && !info.readOnly) info.destructive = true;

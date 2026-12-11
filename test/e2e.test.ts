@@ -3,7 +3,10 @@
  * review -> read/write calls through the guard -> token refresh -> CSRF recovery -> MCP stdio.
  */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -66,6 +69,8 @@ test("capture, learn, review, call", async (t) => {
     assert.ok((stopped.noiseCalls ?? 0) >= 1, "telemetry recorded but kept out of endpoints");
     assert.ok(!stopped.endpoints.some((e) => e.endpoint.includes("/t/")));
     assert.ok(stopped.endpoints.some((e) => e.endpoint.startsWith("POST ") && e.endpoint.endsWith("/login")), "form POST recorded");
+    assert.equal(stopped.scriptsKept, 1, "app.js kept once for the bundle scan");
+    assert.ok(!stopped.endpoints.some((e) => e.endpoint.includes("app.js")));
   });
 
   await t.test("no secrets at rest", () => {
@@ -91,7 +96,7 @@ test("capture, learn, review, call", async (t) => {
   });
 
   await t.test("learn_analyze builds a valid spec", async () => {
-    const r = await app.learnAnalyze({});
+    const r: any = await app.learnAnalyze({});
     assert.equal(r.specValidation, "valid OpenAPI 3.1", String(r.specValidation));
     const ids = loadSpec("mock")!.ops.map((o) => o.opId);
     assert.ok(!loadSpec("mock")!.ops.some((o) => o.path.startsWith("/t/") || o.server.includes("localhost")), "noise and other hosts stay out of the spec");
@@ -114,6 +119,34 @@ test("capture, learn, review, call", async (t) => {
     assert.equal(ap.staticHeaders["x-tenant-id"], "acme");
     const yaml = fs.readFileSync(path.join(dir, "mock", "openapi.yaml"), "utf8");
     assert.ok(!/eyJ[A-Za-z0-9_-]{5,}\.eyJ/.test(yaml), "no token in spec");
+
+    // published spec: found at /v3/api-docs, merged into the observed op, adds what was never called
+    assert.ok(r.publishedSpecs?.some((u: string) => u.endsWith("/v3/api-docs")), JSON.stringify(r.notes));
+    assert.equal(list.summary, "List orders, newest first");
+    assert.ok(list.observed.samples > 0 && list.params.some((p) => p.name === "page"), "traffic facts kept");
+    const notes = op("order_notes_list")!;
+    assert.equal(notes?.observed.source, "published-openapi");
+    assert.equal(notes.enabled, true);
+    assert.ok(JSON.stringify(notes.responses["200"].schema).includes("circular"), "circular schema made standalone");
+    assert.equal(op("orders_archive")!.enabled, false);
+    assert.equal(op("orders_archive")!.destructive, true);
+
+    // bundle scan: unseen REST path reported, persisted query typed by its recovered text, unseen mutation added (off)
+    assert.ok(r.bundle.unseenPaths.includes("/api/v1/invoices/{param}/pdf"), JSON.stringify(r.bundle));
+    assert.ok(!r.bundle.unseenPaths.includes("/api/v1/orders"));
+    assert.equal(r.bundle.graphqlDocuments, 2, "prose like 'query timeout {' is not a document");
+    const stats = op("gql_dashboard_stats")!;
+    assert.equal(stats.graphql?.operationType, "query");
+    assert.equal(stats.enabled, true);
+    assert.ok(stats.graphql?.recoveredQuery?.includes("revenue"));
+    const arch = op("gql_archive_customer")!;
+    assert.equal(arch.observed.source, "js-bundle");
+    assert.equal(arch.enabled, false);
+    assert.ok(arch.graphql?.query?.includes("fragment CustomerBits"));
+    assert.ok(fs.existsSync(path.join(dir, "mock", "bundle-endpoints.json")));
+
+    const review: any = app.specReview({ opId: "orders_get" });
+    assert.ok(review.samples.length > 0 && review.samples.length <= 2, "samples come from the indexed store");
   });
 
   await t.test("reads work through the logged-in session", async () => {
@@ -124,9 +157,13 @@ test("capture, learn, review, call", async (t) => {
     assert.equal(p.data.name, "Gadget");
     const g: any = await app.callOperation({ opId: "gql_get_customer", body: { id: "c1" } });
     assert.equal(g.data.data.customer.email, "ops@acme.test");
+    const stats: any = await app.callOperation({ opId: "gql_dashboard_stats" });
+    assert.equal(stats.data.data.stats.revenue, 234.5, "persisted query still sent by hash");
   });
 
   await t.test("writes are guarded", async () => {
+    await assert.rejects(app.specSetEnabled({ opIds: ["orders_create", "nope"], enabled: true }), /Unknown operation/);
+    assert.equal(app.op("mock", "orders_create").enabled, false, "a bad id changes nothing");
     await assert.rejects(app.callOperation({ opId: "orders_create", body: { customer: "X", amount: 1 } }), /disabled/);
     await app.specSetEnabled({ opIds: ["orders_create", "orders_delete", "orders_release"], enabled: true });
     await assert.rejects(app.callOperation({ opId: "orders_create", body: { customer: "X", amount: 1 } }), /writes are off/);
@@ -171,6 +208,58 @@ test("capture, learn, review, call", async (t) => {
     assert.equal(s.loggedIn, true);
     assert.ok(s.bearerToken.expiresInSeconds > 0);
   });
+
+  await t.test("capture_list and capture_drop", async () => {
+    const listed: any = app.captureList({});
+    assert.equal(listed.captures.length, 1);
+    const id = listed.captures[0].id;
+    assert.ok(listed.captures[0].exchanges > 0);
+    const held: any = app.captureDrop({ captureIds: [id] });
+    assert.equal(held.needsConfirm, true);
+    assert.equal((app.captureList({}) as any).captures.length, 1, "nothing deleted without confirm");
+    const dropped: any = app.captureDrop({ captureIds: [id], confirm: true });
+    assert.ok(dropped.exchangesDeleted > 0);
+    assert.equal((app.captureList({}) as any).captures.length, 0);
+    assert.throws(() => app.captureDrop({ captureIds: [id] }), /No captures/);
+  });
+});
+
+test("HTTP transport refuses foreign Host headers (DNS rebinding)", async () => {
+  const port = await new Promise<number>((r) => {
+    const s = net.createServer().listen(0, "127.0.0.1", () => {
+      const p = (s.address() as net.AddressInfo).port;
+      s.close(() => r(p));
+    });
+  });
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", path.resolve("src/server.ts"), "--http", String(port)], {
+    env: { ...process.env, WAB_SITES_DIR: dir, WAB_HEADLESS: "1" },
+    stdio: "ignore",
+  });
+  const post = (host: string) =>
+    new Promise<number>((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+      const req = http.request({ host: "127.0.0.1", port, path: "/mcp", method: "POST", headers: { host, "content-type": "application/json", accept: "application/json, text/event-stream" } }, (res) => {
+        res.resume();
+        resolve(res.statusCode!);
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  try {
+    for (let i = 0; ; i++) {
+      try {
+        await post(`127.0.0.1:${port}`);
+        break;
+      } catch (e) {
+        if (i > 100) throw e;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    assert.equal(await post(`attacker.example:${port}`), 403);
+    assert.equal(await post(`localhost:${port}`), 200);
+  } finally {
+    child.kill();
+  }
 });
 
 test("MCP over stdio uses the persisted session", async () => {

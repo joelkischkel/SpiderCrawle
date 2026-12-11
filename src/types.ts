@@ -68,6 +68,8 @@ export interface GraphQLInfo {
   query: string | null;
   persistedHash: string | null;
   transport: "POST" | "GET";
+  /** Query text found in the app's bundle for a persisted query; documentation only, never sent. */
+  recoveredQuery?: string;
 }
 
 export interface Operation {
@@ -91,7 +93,7 @@ export interface Operation {
     firstSeen: string | null;
     lastSeen: string | null;
     statuses: number[];
-    source: "traffic" | "odata-metadata" | "graphql-introspection";
+    source: "traffic" | "odata-metadata" | "graphql-introspection" | "published-openapi" | "js-bundle";
   };
   uiContext: string[];
   idFlow: string[];

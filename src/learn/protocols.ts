@@ -5,7 +5,7 @@
  */
 import { XMLParser } from "fast-xml-parser";
 import type { Exchange, GraphQLInfo, JSONSchema, Operation, Param } from "../types.js";
-import { snake } from "./crud.js";
+import { mapCrud, opIdFor, snake } from "./crud.js";
 import { tryParseJson } from "./schema.js";
 
 // ---------------------------------------------------------------- GraphQL
@@ -20,7 +20,12 @@ export interface GqlCall {
   ex: Exchange;
 }
 
-export function operationTypeOf(query: string | null, name: string | null): GraphQLInfo["operationType"] {
+/**
+ * Without query text (persisted queries) the type is a guess: GET is a query (servers refuse
+ * mutations over GET), a read-verb name is a query, anything else counts as a mutation, so it
+ * starts disabled. A bundle scan that recovers the text settles it.
+ */
+export function operationTypeOf(query: string | null, name: string | null, transport: "POST" | "GET" = "POST"): GraphQLInfo["operationType"] {
   if (query) {
     const q = query.replace(/#[^\n]*/g, "");
     const m = q.match(/^\s*(?:fragment[\s\S]*?\}\s*)*(query|mutation|subscription)\b/);
@@ -29,7 +34,8 @@ export function operationTypeOf(query: string | null, name: string | null): Grap
     if (m2) return m2[1] as any;
     return "query";
   }
-  return name && /^(create|update|delete|remove|add|set|save|insert|upsert|submit|cancel|approve|reject|archive)/i.test(name) ? "mutation" : "query";
+  if (transport === "GET") return "query";
+  return name && /^(get|list|fetch|find|search|query|load|read|lookup)($|[A-Z_])/.test(name.charAt(0).toLowerCase() + name.slice(1)) ? "query" : "mutation";
 }
 
 function nameFromQuery(q: string | null): string | null {
@@ -54,7 +60,7 @@ export function parseGraphQL(e: Exchange): GqlCall[] | null {
       server: u.origin,
       path: u.pathname,
       host: u.host,
-      info: { operationName, operationType: operationTypeOf(query, operationName), query, persistedHash: hash, transport },
+      info: { operationName, operationType: operationTypeOf(query, operationName, transport), query, persistedHash: hash, transport },
       variables: b.variables ?? {},
       response: resp,
       ex: e,
@@ -412,6 +418,105 @@ export function opsFromMetadata(model: EdmModel, root: string, authProfile: stri
       const props = Object.fromEntries(f.params.map((p) => [p.name, pschema(p)]));
       const req = f.params.filter((p) => !p.nullable).map((p) => p.name);
       ops.push(mk({ opId: `${resource === name ? "" : resource + "_"}${name}`, method: "POST", path, summary: `Action ${f.name}`, description: `OData action ${f.name}.`, params, requestBody: { contentType: "application/json", schema: { type: "object", properties: props, ...(req.length ? { required: req } : {}) }, required: req.length > 0 }, crud: { resource, role: "action", action: name, readOnly: false }, destructive: true }));
+    }
+  }
+  return ops;
+}
+
+// ---------------------------------------------------------------- published OpenAPI / Swagger
+
+export const SPEC_PATHS = ["/openapi.json", "/swagger.json", "/v3/api-docs", "/v2/api-docs", "/api-docs", "/swagger/v1/swagger.json"];
+
+/** A published OpenAPI 3 or Swagger 2 document in a response body, or null. */
+export function asPublishedSpec(text: string | null | undefined): any | null {
+  if (!text?.includes('"paths"')) return null;
+  const d = tryParseJson(text) as any;
+  return d && typeof d === "object" && (d.openapi || d.swagger) && d.paths && typeof d.paths === "object" ? d : null;
+}
+
+/** Schemas that stand alone: $refs left by circular types become a note, depth is capped. */
+function standalone(s: any, depth = 0): any {
+  if (Array.isArray(s)) return s.map((x) => standalone(x, depth + 1));
+  if (!s || typeof s !== "object") return s;
+  if (depth > 24) return {};
+  if (typeof s.$ref === "string") return { description: `circular: ${s.$ref}` };
+  return Object.fromEntries(Object.entries(s).map(([k, v]) => [k, standalone(v, depth + 1)]));
+}
+
+const firstContent = (c: any): [string | undefined, any] => {
+  const ct = c?.["application/json"] ? "application/json" : Object.keys(c ?? {})[0];
+  return [ct, ct ? c[ct]?.schema : undefined];
+};
+
+/** Operations from a dereferenced published spec (OpenAPI 3 or Swagger 2), named and rated like learned ones. */
+export function opsFromPublished(doc: any, specUrl: string, authProfileFor: (server: string, path: string) => string): Operation[] {
+  const v2 = !!doc.swagger;
+  let base: URL;
+  try {
+    base = v2 ? new URL(doc.basePath ?? "/", doc.host ? `${new URL(specUrl).protocol}//${doc.host}` : specUrl) : new URL(doc.servers?.[0]?.url ?? "/", specUrl);
+  } catch {
+    base = new URL("/", specUrl); // server URL with {variables}
+  }
+  const server = base.origin;
+  const prefix = base.pathname.replace(/\/$/, "");
+  const host = base.host;
+  const siblings = new Set(Object.keys(doc.paths).map((p) => `${host} ${(prefix + p).replace(/\{[^}]+\}/g, "{}")}`));
+  const ops: Operation[] = [];
+  for (const [p, item] of Object.entries<any>(doc.paths)) {
+    for (const m of ["get", "put", "post", "delete", "patch", "head"]) {
+      const o = item?.[m];
+      if (!o) continue;
+      const path = prefix + p;
+      const method = m.toUpperCase();
+      const declared = [...(item.parameters ?? []), ...(o.parameters ?? [])];
+      const params: Param[] = declared
+        .filter((x: any) => x.in === "path" || x.in === "query")
+        .map((x: any) => ({
+          name: x.name,
+          in: x.in,
+          required: x.in === "path" || !!x.required,
+          schema: standalone(x.schema ?? Object.fromEntries(["type", "format", "enum", "items", "default", "minimum", "maximum"].filter((k) => k in x).map((k) => [k, x[k]]))),
+          ...(x.description ? { description: x.description } : {}),
+        }));
+      for (const [, name] of path.matchAll(/\{([^}]+)\}/g)) if (!params.some((x) => x.in === "path" && x.name === name)) params.push({ name, in: "path", required: true, schema: { type: "string" } });
+      let body: Operation["requestBody"];
+      if (v2) {
+        const b = declared.find((x: any) => x.in === "body");
+        const form = declared.filter((x: any) => x.in === "formData");
+        const ct = (o.consumes ?? doc.consumes)?.[0] ?? (form.length ? "application/x-www-form-urlencoded" : "application/json");
+        if (b) body = { contentType: ct, schema: standalone(b.schema ?? {}), required: !!b.required };
+        else if (form.length) body = { contentType: ct, schema: { type: "object", properties: Object.fromEntries(form.map((f: any) => [f.name, standalone({ type: f.type === "file" ? "string" : f.type })])) }, required: form.some((f: any) => f.required) };
+      } else if (o.requestBody) {
+        const [ct, schema] = firstContent(o.requestBody.content);
+        if (ct) body = { contentType: ct, schema: standalone(schema ?? {}), required: !!o.requestBody.required };
+      }
+      const responses: Operation["responses"] = {};
+      for (const [code, r] of Object.entries<any>(o.responses ?? {})) {
+        if (!/^\d{3}$/.test(code)) continue;
+        const [ct, schema] = v2 ? [(o.produces ?? doc.produces)?.[0] ?? (r.schema ? "application/json" : undefined), r.schema] : firstContent(r.content);
+        responses[code] = { description: r.description ?? "", ...(ct ? { contentType: ct } : {}), ...(schema ? { schema: standalone(schema) } : {}) };
+      }
+      const crud = mapCrud({ host, method, segs: path.split("/"), exchanges: [] }, siblings, 0);
+      const okSchema = Object.entries(responses).find(([c]) => c.startsWith("2"))?.[1].schema;
+      if (crud.role === "get" && !path.endsWith("}") && okSchema?.type === "array") crud.role = "list";
+      ops.push({
+        opId: opIdFor(crud),
+        method,
+        server,
+        path,
+        summary: o.summary || `${method} ${path}`,
+        description: [o.description, o.deprecated ? "Deprecated." : "", o.operationId ? `Published operationId: ${o.operationId}.` : ""].filter(Boolean).join(" "),
+        params,
+        ...(body ? { requestBody: body } : {}),
+        responses,
+        crud: { resource: crud.resource, role: crud.role, ...(crud.action ? { action: crud.action } : {}), readOnly: crud.readOnly },
+        authProfile: authProfileFor(server, path),
+        destructive: crud.destructive,
+        enabled: crud.readOnly,
+        observed: { samples: 0, firstSeen: null, lastSeen: null, statuses: [], source: "published-openapi" },
+        uiContext: [],
+        idFlow: [],
+      });
     }
   }
   return ops;
