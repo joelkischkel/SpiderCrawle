@@ -18,6 +18,7 @@ process.env.WAB_HEADLESS = "1";
 const { App } = await import("../src/tools/app.js");
 const { buildTools } = await import("../src/server.js");
 const { loadSpec } = await import("../src/spec/openapi.js");
+const { Store } = await import("../src/store/db.js");
 
 let mock: Awaited<ReturnType<typeof startMockSite>>;
 const app = new App();
@@ -60,6 +61,11 @@ test("capture, learn, review, call", async (t) => {
     const stopped = app.captureStop({});
     assert.ok(stopped.exchanges >= 15, `recorded ${stopped.exchanges}`);
     assert.ok(stopped.endpoints.some((e) => e.endpoint.includes("/api/v1/orders/{orderId}") && e.ui.includes("Delete order")));
+    // everything is recorded; the summary splits off other hosts and telemetry
+    assert.ok(stopped.otherHosts?.some((h) => h.host.startsWith("localhost:")), JSON.stringify(stopped.otherHosts));
+    assert.ok((stopped.noiseCalls ?? 0) >= 1, "telemetry recorded but kept out of endpoints");
+    assert.ok(!stopped.endpoints.some((e) => e.endpoint.includes("/t/")));
+    assert.ok(stopped.endpoints.some((e) => e.endpoint.startsWith("POST ") && e.endpoint.endsWith("/login")), "form POST recorded");
   });
 
   await t.test("no secrets at rest", () => {
@@ -69,12 +75,26 @@ test("capture, learn, review, call", async (t) => {
     for (const sid of mock.state.sessions) assert.ok(!bytes.includes(sid), "session cookie leaked into store");
     for (const c of mock.state.csrf.values()) assert.ok(!bytes.includes(c), "CSRF token leaked into store");
     assert.ok(bytes.includes("redacted:jwt exp="));
+
+    const store = new Store(path.join(dir, "mock", "traffic.db"));
+    const exs = store.exchanges();
+    store.close();
+    const feed = exs.find((e) => e.path === "/bin/feed")!;
+    assert.ok(feed?.reqBinary && feed.respBinary, "binary bodies flagged");
+    assert.deepEqual([...Buffer.from(feed.reqBody!, "base64")], [0x0a, 0x02, 0x08, 0x01, 0x00, 0xff], "request bytes intact");
+    const resp = Buffer.from(feed.respBody!, "base64");
+    assert.ok(resp.subarray(-3).equals(Buffer.from([0x10, 0x00, 0xff])), "response bytes intact");
+    assert.ok(resp.toString("latin1").includes("<redacted:jwt"), "JWT blanked in binary body");
+    for (const tok of mock.state.tokens) assert.ok(!resp.toString("latin1").includes(tok.split(".")[2]), "JWT leaked in binary body");
+    const login = exs.find((e) => e.method === "POST" && e.path === "/login")!;
+    assert.ok(login.reqBody?.includes("password=%3Credacted%3E") && !login.reqBody.includes("password=pw"), login.reqBody ?? "");
   });
 
   await t.test("learn_analyze builds a valid spec", async () => {
     const r = await app.learnAnalyze({});
     assert.equal(r.specValidation, "valid OpenAPI 3.1", String(r.specValidation));
     const ids = loadSpec("mock")!.ops.map((o) => o.opId);
+    assert.ok(!loadSpec("mock")!.ops.some((o) => o.path.startsWith("/t/") || o.server.includes("localhost")), "noise and other hosts stay out of the spec");
     for (const id of ["orders_list", "orders_get", "orders_create", "orders_update", "orders_delete", "orders_release", "order_lines_list", "gql_get_customer", "gql_update_customer", "products_list", "products_get", "products_discontinue"]) {
       assert.ok(ids.includes(id), `missing ${id}; have ${ids.join(", ")}`);
     }

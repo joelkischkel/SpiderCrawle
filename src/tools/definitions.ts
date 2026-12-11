@@ -55,7 +55,7 @@ export function staticTools(app: App): ToolDef[] {
     { name: "site_list", description: "List configured sites with operation counts and browser state.", inputSchema: obj({}), annotations: RO, handler: () => app.siteList() },
     {
       name: "capture_start",
-      description: "Open (or attach to) the site's browser and start recording the API calls the front-end makes, with the UI action that triggered each. Secrets are redacted before storage.",
+      description: "Open (or attach to) the site's browser and start recording the calls the front-end makes on any host (not static assets or page loads), with the UI action that triggered each. Binary bodies are kept as base64. Secrets are redacted before storage; learn_analyze picks which hosts to learn.",
       inputSchema: obj({ site, label: { type: "string", description: "What this session covers, e.g. 'orders CRUD'" } }),
       annotations: { ...LOCAL_WRITE, idempotentHint: false, openWorldHint: true },
       handler: (a) => app.captureStart(a),
@@ -82,19 +82,20 @@ export function staticTools(app: App): ToolDef[] {
     { name: "capture_stop", description: "Stop recording; returns call counts per endpoint.", inputSchema: obj({ site }), annotations: LOCAL_WRITE, handler: (a) => app.captureStop(a) },
     {
       name: "capture_import_har",
-      description: "Load a DevTools HAR export into the site's traffic store (fallback when no browser can be attached). Only the site's API hosts are kept; secrets are redacted.",
+      description: "Load a DevTools HAR export into the site's traffic store (fallback when no browser can be attached). All hosts are kept like a capture; secrets are redacted.",
       inputSchema: obj({ site, path: { type: "string", description: "Absolute path to the .har file" } }, ["path"]),
       annotations: { ...LOCAL_WRITE, idempotentHint: false },
       handler: (a) => app.captureImportHar(a),
     },
     {
       name: "learn_analyze",
-      description: "Turn captured traffic into operations (path templates, schemas, auth, CRUD roles) and write the site's draft OpenAPI spec. Keeps review decisions from an earlier spec.",
+      description: "Turn captured traffic on the site's apiHosts into operations (path templates, schemas, auth, CRUD roles) and write the site's draft OpenAPI spec. Keeps review decisions from an earlier spec. Change apiHosts and re-run to learn other recorded hosts.",
       inputSchema: obj({
         site,
         fetchMetadata: { type: "boolean", description: "Fetch OData $metadata when not captured (default true)" },
         introspect: { type: "boolean", description: "Try GraphQL introspection (default false)" },
         minimizeHeaders: { type: "boolean", description: "Replay one safe GET per host to find the minimal header set (default false)" },
+        includeNoise: { type: "boolean", description: "Also learn analytics/telemetry-looking calls on the API hosts (default false)" },
       }),
       annotations: { ...LOCAL_WRITE, openWorldHint: true },
       handler: (a) => app.learnAnalyze(a),

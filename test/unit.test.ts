@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { redactBody, redactHeaders, redactUrl } from "../src/capture/redact.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { redactBody, redactHeaders, redactUrl, storeBody } from "../src/capture/redact.js";
+import { inScope } from "../src/learn/analyze.js";
+import { Store } from "../src/store/db.js";
 import { mapCrud, opIdFor } from "../src/learn/crud.js";
 import { parseMetadata } from "../src/learn/protocols.js";
 import { inferSchema } from "../src/learn/schema.js";
@@ -147,4 +153,46 @@ test("parseMetadata reads OData v2 SAP annotations", () => {
   assert.equal(m.version, "2");
   assert.equal(m.sets[0].deletable, false);
   assert.equal(m.functions[0].httpMethod, "POST");
+});
+
+test("storeBody keeps binary bytes as base64 with JWTs blanked in place", () => {
+  const tok = jwt(1_900_000_000);
+  const bin = Buffer.concat([Buffer.from([0x0a, 0x7f]), Buffer.from(tok), Buffer.from([0x10, 0x00, 0xff])]);
+  const b = storeBody(bin, "application/x-protobuf");
+  assert.equal(b.binary, true);
+  const out = Buffer.from(b.body!, "base64");
+  assert.equal(out.length, bin.length, "same length, so length prefixes still parse");
+  assert.ok(out.subarray(-3).equals(Buffer.from([0x10, 0x00, 0xff])));
+  assert.ok(out.toString("latin1").startsWith("\x0a\x7f<redacted:jwt") && !out.toString("latin1").includes("c2lnbmF0dXJl"));
+  const text = storeBody(Buffer.from(JSON.stringify({ token: "abc", name: "ü" })), "application/json");
+  assert.deepEqual(text, { body: '{"token":"<redacted>","name":"ü"}', binary: false });
+  assert.equal(storeBody(Buffer.from("héllo").subarray(0, 2)).binary, false, "a cut-off UTF-8 char is still text");
+  assert.deepEqual(storeBody(null), { body: null, binary: false });
+});
+
+test("inScope: learning keeps API hosts and drops noise unless asked", () => {
+  const hosts = ["app.example.com"];
+  assert.equal(inScope({ host: "app.example.com", path: "/api/orders" }, hosts), true);
+  assert.equal(inScope({ host: "api.stripe.com", path: "/v1/charges" }, hosts), false);
+  assert.equal(inScope({ host: "app.example.com", path: "/api/v1/events" }, hosts), false);
+  assert.equal(inScope({ host: "app.example.com", path: "/api/v1/events" }, hosts, true), true);
+  assert.equal(inScope({ host: "api.stripe.com", path: "/v1/charges" }, [...hosts, "api.stripe.com"]), true);
+});
+
+test("Store upgrades a traffic.db from before binary bodies", () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wab-db-")), "traffic.db");
+  const old = new DatabaseSync(file);
+  old.exec(`CREATE TABLE exchanges (id INTEGER PRIMARY KEY AUTOINCREMENT, capture_id INTEGER, ts INTEGER NOT NULL, method TEXT NOT NULL, url TEXT NOT NULL,
+    host TEXT NOT NULL, path TEXT NOT NULL, req_headers TEXT NOT NULL, req_body TEXT, status INTEGER NOT NULL, resp_headers TEXT NOT NULL, resp_body TEXT,
+    resp_truncated INTEGER NOT NULL DEFAULT 0, page_url TEXT, ui_context TEXT, resource_type TEXT NOT NULL);
+    INSERT INTO exchanges(ts, method, url, host, path, req_headers, status, resp_headers, resource_type) VALUES (1, 'GET', 'http://h/a', 'h', '/a', '{}', 200, '{}', 'xhr');`);
+  old.close();
+  const store = new Store(file);
+  const base = { captureId: null, ts: 2, method: "POST", url: "http://h/b", host: "h", path: "/b", reqHeaders: {}, status: 200, respHeaders: {}, respTruncated: false, pageUrl: null, uiContext: null, resourceType: "fetch" };
+  store.insertExchange({ ...base, reqBody: "AAE=", respBody: null, reqBinary: true });
+  const [a, b] = store.exchanges();
+  store.close();
+  assert.equal(a.reqBinary, false);
+  assert.equal(b.reqBinary, true);
+  assert.equal(b.respBinary, false);
 });

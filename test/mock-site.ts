@@ -139,6 +139,10 @@ on('customer', () => gql('GetCustomer', 'query GetCustomer($id: ID!) { customer(
 on('rename', () => gql('UpdateCustomer', 'mutation UpdateCustomer($id: ID!, $name: String!) { updateCustomer(id: $id, name: $name) { id name } }', { id: 'c1', name: 'Acme Corp' }));
 on('products', async () => { await odata('/$metadata'); await odata('/Products?$top=10'); await odata('/Products(1)'); });
 token();
+// on load, like real apps: a protobuf call, telemetry, and a call to another host
+fetch('/bin/feed', { method: 'POST', headers: { 'Content-Type': 'application/x-protobuf' }, body: new Uint8Array([0x0a, 0x02, 0x08, 0x01, 0x00, 0xff]) });
+fetch('/t/events', { method: 'POST', body: '{"e":"view"}' });
+fetch('http://localhost:' + location.port + '/t/ping', { mode: 'no-cors' });
 </script></body></html>`;
 
 function cookies(req: http.IncomingMessage): Record<string, string> {
@@ -180,6 +184,12 @@ export async function startMockSite(state = newState()) {
       return json(200, { access_token: t, expires_at: Math.floor(Date.now() / 1000) + 3600 });
     }
     if (url.pathname === "/favicon.ico") return void res.writeHead(404).end();
+    if (url.pathname.startsWith("/t/")) return void res.writeHead(204).end();
+    if (url.pathname === "/bin/feed") {
+      // protobuf-like bytes with a token inside: binary bodies must be stored as bytes, the JWT blanked
+      res.writeHead(200, { "content-type": "application/x-protobuf" });
+      return res.end(Buffer.concat([Buffer.from([0x0a, 0x7f]), Buffer.from(issueToken(state)), Buffer.from([0x10, 0x00, 0xff])]));
+    }
 
     // ---- OData (cookie auth only)
     if (url.pathname.startsWith("/odata/v4/catalog")) {

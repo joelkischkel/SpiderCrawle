@@ -3,14 +3,18 @@ import { chromium, type Browser, type BrowserContext, type Page, type Request } 
 import { hostAllowed, sitePaths, UserError } from "../config.js";
 import { Store } from "../store/db.js";
 import type { SiteProfile } from "../types.js";
-import { isSecretHeader, redactBody, redactHeaders, redactUrl } from "./redact.js";
+import { isSecretHeader, redactHeaders, redactUrl, storeBody } from "./redact.js";
 
 const RESPONSE_CAP = 1_000_000;
 
-/** Hosts that are never API traffic for the site, even if they match an allowlist suffix. */
-const NOISE_HOST =
-  /(google-analytics|googletagmanager|doubleclick|segment\.(io|com)|sentry\.io|hotjar|mixpanel|amplitude|newrelic|nr-data|datadoghq|fullstory|intercom|launchdarkly|optimizely|clarity\.ms|facebook\.net|bat\.bing)/i;
-const NOISE_PATH = /\/(collect|beacon|telemetry|analytics|metrics|log|logs|rum|events?)\/?$/i;
+const STATIC = new Set(["stylesheet", "image", "media", "font", "script", "texttrack", "manifest"]);
+
+/**
+ * What a capture records: every request on any host except static assets and page loads, so
+ * learn_analyze can change scope (API hosts, noise) later without capturing again. Form POSTs
+ * (document) are kept.
+ */
+export const capturable = (resourceType: string, method: string) => !STATIC.has(resourceType) && !(resourceType === "document" && method.toUpperCase() === "GET");
 
 const UI_HOOK = `(() => {
   if (window.__wabHooked) return; window.__wabHooked = true;
@@ -113,22 +117,20 @@ export class SiteBrowser {
     });
   }
 
-  private isApi(req: Request, url: URL): boolean {
-    const t = req.resourceType();
-    if (t !== "xhr" && t !== "fetch") return false;
-    if (NOISE_HOST.test(url.host) || NOISE_PATH.test(url.pathname)) return false;
-    return hostAllowed(url.host, this.profile.apiHosts);
-  }
-
   private async onRequest(req: Request) {
+    if (!capturable(req.resourceType(), req.method())) return;
     const url = new URL(req.url());
-    if (!this.isApi(req, url)) return;
+    // live headers are harvested for the site's own hosts only; the capture takes every host
+    const own = hostAllowed(url.host, this.profile.apiHosts);
+    if (!own && !this.capture) return;
     const headers = await req.allHeaders();
-    for (const [k, v] of Object.entries(headers)) {
-      const n = k.toLowerCase();
-      if (n === "cookie" || n.startsWith(":")) continue;
-      if (isSecretHeader(n) && /^(fetch|required)$/i.test(v)) continue;
-      this.wire.set(`${url.host}|${n}`, { value: v, ts: Date.now() });
+    if (own) {
+      for (const [k, v] of Object.entries(headers)) {
+        const n = k.toLowerCase();
+        if (n === "cookie" || n.startsWith(":")) continue;
+        if (isSecretHeader(n) && /^(fetch|required)$/i.test(v)) continue;
+        this.wire.set(`${url.host}|${n}`, { value: v, ts: Date.now() });
+      }
     }
     const cap = this.capture;
     if (!cap || this.suppress > 0) return;
@@ -138,18 +140,15 @@ export class SiteBrowser {
       page = req.frame().page();
     } catch {}
     const ui = page ? this.lastUi.get(page) : undefined;
-    let respBody: string | null = null;
-    let truncated = false;
-    if (res) {
-      try {
-        const buf = await res.body();
-        truncated = buf.length > RESPONSE_CAP;
-        respBody = buf.subarray(0, RESPONSE_CAP).toString("utf8");
-      } catch {
-        respBody = null;
-      }
+    let buf: Buffer | null = null;
+    try {
+      buf = res ? await res.body() : null;
+    } catch {
+      /* redirects and aborted responses have no body */
     }
     const respHeaders = res ? await res.allHeaders() : {};
+    const reqBody = storeBody(req.postDataBuffer(), headers["content-type"] ?? "");
+    const respBody = storeBody(buf?.subarray(0, RESPONSE_CAP), respHeaders["content-type"] ?? "");
     cap.store.insertExchange({
       captureId: cap.id,
       ts: Date.now(),
@@ -158,11 +157,13 @@ export class SiteBrowser {
       host: url.host,
       path: url.pathname,
       reqHeaders: redactHeaders(headers),
-      reqBody: redactBody(req.postData(), headers["content-type"] ?? ""),
+      reqBody: reqBody.body,
+      reqBinary: reqBody.binary,
       status: res?.status() ?? 0,
       respHeaders: redactHeaders(respHeaders),
-      respBody: redactBody(respBody, respHeaders["content-type"] ?? ""),
-      respTruncated: truncated,
+      respBody: respBody.body,
+      respBinary: respBody.binary,
+      respTruncated: !!buf && buf.length > RESPONSE_CAP,
       pageUrl: page ? redactUrl(page.url()) : null,
       uiContext: ui && Date.now() - ui.ts < 8000 ? ui.text : null,
       resourceType: req.resourceType(),

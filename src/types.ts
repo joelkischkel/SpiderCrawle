@@ -36,6 +36,9 @@ export interface Exchange {
   respHeaders: Record<string, string>;
   respBody: string | null;
   respTruncated: boolean;
+  /** The body is base64 of binary bytes (protobuf, msgpack...), not text. */
+  reqBinary?: boolean;
+  respBinary?: boolean;
   pageUrl: string | null;
   uiContext: string | null;
   resourceType: string;

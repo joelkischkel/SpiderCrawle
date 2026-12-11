@@ -3,7 +3,7 @@
  * role -> draft OpenAPI spec (review state of an earlier spec is kept).
  */
 import fs from "node:fs";
-import { sitePaths } from "../config.js";
+import { hostAllowed, sitePaths } from "../config.js";
 import type { Runner } from "../runtime/runner.js";
 import { loadSpec, mergeReview, opKey, writeSpec } from "../spec/openapi.js";
 import type { Store } from "../store/db.js";
@@ -23,6 +23,18 @@ export interface AnalyzeOptions {
   introspect?: boolean;
   /** Replay one safe GET per host, dropping one header at a time, to find the minimal auth set. */
   minimizeHeaders?: boolean;
+  /** Also learn analytics/telemetry-looking calls, which are left out by default. */
+  includeNoise?: boolean;
+}
+
+const NOISE_HOST =
+  /(google-analytics|googletagmanager|doubleclick|segment\.(io|com)|sentry\.io|hotjar|mixpanel|amplitude|newrelic|nr-data|datadoghq|fullstory|intercom|launchdarkly|optimizely|clarity\.ms|facebook\.net|bat\.bing)/i;
+const NOISE_PATH = /\/(collect|beacon|telemetry|analytics|metrics|log|logs|rum|events?)\/?$/i;
+
+/** Captures keep every host; learning uses the site's API hosts and, unless asked, skips analytics and telemetry. */
+export function inScope(e: Pick<Exchange, "host" | "path">, apiHosts: string[], includeNoise = false): boolean {
+  if (!hostAllowed(e.host, apiHosts)) return false;
+  return includeNoise || !(NOISE_HOST.test(e.host) || NOISE_PATH.test(e.path));
 }
 
 const ok = (e: Exchange) => e.status >= 200 && e.status < 400;
@@ -98,7 +110,7 @@ interface RestGroup extends Group {
 }
 
 export async function analyze(profile: SiteProfile, store: Store, runner: Runner | null, opts: AnalyzeOptions = {}) {
-  const all = store.exchanges().filter((e) => e.status > 0 && e.method !== "OPTIONS");
+  const all = store.exchanges().filter((e) => e.status > 0 && e.method !== "OPTIONS" && inScope(e, profile.apiHosts, opts.includeNoise));
   const notes: string[] = [];
   const exchangesOf = new Map<Operation, Exchange[]>();
   const pathValuesOf = new Map<Operation, Map<string, Set<string>>>();

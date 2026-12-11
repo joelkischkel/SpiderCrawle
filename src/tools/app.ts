@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { BrowserManager, snapshot } from "../capture/browser.js";
 import { importHar } from "../capture/har.js";
 import { defaultProfile, hostAllowed, listSites, loadProfile, saveProfile, sitePaths, sitesDir, UserError } from "../config.js";
-import { analyze } from "../learn/analyze.js";
+import { analyze, inScope } from "../learn/analyze.js";
 import { tryParseJson } from "../learn/schema.js";
 import { joinSegs, templatePath } from "../learn/template.js";
 import { Runner } from "../runtime/runner.js";
@@ -181,8 +181,16 @@ export class App {
     cap.store.stopCapture(cap.id);
     const exs = cap.store.exchanges(cap.id);
     cap.store.close();
+    const { apiHosts } = loadProfile(site);
+    const otherHosts = new Map<string, number>();
+    let noise = 0;
     const counts = new Map<string, { n: number; statuses: Set<number>; ui: Set<string> }>();
     for (const e of exs) {
+      if (!inScope(e, apiHosts)) {
+        if (hostAllowed(e.host, apiHosts)) noise++;
+        else otherHosts.set(e.host, (otherHosts.get(e.host) ?? 0) + 1);
+        continue;
+      }
       const k = `${e.method} ${e.host}${joinSegs(templatePath(e.path).segs)}`;
       const c = counts.get(k) ?? { n: 0, statuses: new Set(), ui: new Set() };
       c.n++;
@@ -195,7 +203,9 @@ export class App {
       captureId: cap.id,
       exchanges: exs.length,
       endpoints: [...counts.entries()].sort((x, y) => y[1].n - x[1].n).map(([endpoint, c]) => ({ endpoint, calls: c.n, statuses: [...c.statuses], ui: [...c.ui].slice(0, 3) })),
-      next: "Run learn_analyze to build the spec.",
+      ...(otherHosts.size ? { otherHosts: [...otherHosts.entries()].sort((x, y) => y[1] - x[1]).slice(0, 20).map(([host, calls]) => ({ host, calls })) } : {}),
+      ...(noise ? { noiseCalls: noise } : {}),
+      next: "Run learn_analyze to build the spec. Everything was recorded: to learn otherHosts too, add them with site_configure(apiHosts); to learn noiseCalls (analytics/telemetry paths), pass includeNoise: true.",
     };
   }
 
@@ -203,7 +213,7 @@ export class App {
     const profile = this.profile(a.site);
     const store = new Store(sitePaths(profile.name).db);
     try {
-      return { site: profile.name, ...importHar(a.path, profile, store), next: "Run learn_analyze to build the spec." };
+      return { site: profile.name, ...importHar(a.path, store), next: "Run learn_analyze to build the spec." };
     } finally {
       store.close();
     }
@@ -268,7 +278,7 @@ export class App {
 
   // ---------------------------------------------------------------- learn & review
 
-  async learnAnalyze(a: { site?: string; fetchMetadata?: boolean; introspect?: boolean; minimizeHeaders?: boolean }) {
+  async learnAnalyze(a: { site?: string; fetchMetadata?: boolean; introspect?: boolean; minimizeHeaders?: boolean; includeNoise?: boolean }) {
     const profile = this.profile(a.site);
     const store = new Store(sitePaths(profile.name).db);
     try {
@@ -326,7 +336,14 @@ export class App {
         .exchanges()
         .filter((e) => e.host === host && e.method === op.method && (re.test(decodeURIComponent(e.path)) || re.test(e.path)))
         .slice(-2)
-        .map((e) => ({ url: e.url, status: e.status, ui: e.uiContext, requestBody: clip(e.reqBody), responseBody: clip(e.respBody) }));
+        .map((e) => ({
+          url: e.url,
+          status: e.status,
+          ui: e.uiContext,
+          requestBody: clip(e.reqBody),
+          responseBody: clip(e.respBody),
+          ...(e.reqBinary || e.respBinary ? { base64: [...(e.reqBinary ? ["requestBody"] : []), ...(e.respBinary ? ["responseBody"] : [])] } : {}),
+        }));
     } catch {
       return [];
     } finally {

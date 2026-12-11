@@ -21,7 +21,7 @@ const SECRET_HEADER_PART = /token|secret|session|signature|auth|csrf|xsrf|api[-_
 const SIGNAL_VALUES = /^(fetch|required|unsafe)$/i;
 
 const SECRET_KEY =
-  /^(password|passwd|pwd|pass|secret|client_secret|token|access_token|refresh_token|id_token|accesstoken|refreshtoken|idtoken|api_?key|authorization|session_?id|sessionid|otp|pin|cvv|cvc|card_?number|csrf_?token|xsrf_?token)$/i;
+  /^(password|passwd|pwd|pass|passcode|secret|client_secret|token|access_token|refresh_token|id_token|accesstoken|refreshtoken|idtoken|api_?key|authorization|session_?id|sessionid|otp|pin|cvv|cvc|card_?number|csrf_?token|xsrf_?token)$/i;
 const SECRET_KEY_SUFFIX = /(password|secret|token)$/i;
 
 export function isSecretHeader(name: string): boolean {
@@ -120,6 +120,24 @@ export function redactBody(body: string | null, contentType = ""): string | null
     return redactString(p.toString());
   }
   return redactString(body);
+}
+
+const CONTROL = /[\x00-\x08\x0e-\x1f]/;
+
+/**
+ * A body as stored: redacted UTF-8 text when the bytes are text, else base64 (protobuf, msgpack...).
+ * ponytail: in binary bodies only JWTs are found, blanked in place so length prefixes still parse;
+ * opaque tokens inside binary formats stay. Add per-format decoding if a site needs it.
+ */
+export function storeBody(buf: Buffer | null | undefined, contentType = ""): { body: string | null; binary: boolean } {
+  if (!buf) return { body: null, binary: false };
+  let text: string | null = null;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buf, { stream: true }); // stream: a cut-off last char is not an error
+  } catch {}
+  if (text !== null && !CONTROL.test(text)) return { body: redactBody(text, contentType), binary: false };
+  const blanked = buf.toString("latin1").replace(JWT_RE, (m) => `<redacted:jwt${"*".repeat(m.length - 14)}>`);
+  return { body: Buffer.from(blanked, "latin1").toString("base64"), binary: true };
 }
 
 export function redactUrl(url: string): string {

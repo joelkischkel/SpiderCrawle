@@ -33,12 +33,17 @@ export class Store {
         resp_headers TEXT NOT NULL,
         resp_body TEXT,
         resp_truncated INTEGER NOT NULL DEFAULT 0,
+        req_binary INTEGER NOT NULL DEFAULT 0,
+        resp_binary INTEGER NOT NULL DEFAULT 0,
         page_url TEXT,
         ui_context TEXT,
         resource_type TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS exchanges_capture ON exchanges(capture_id);
     `);
+    // databases from before binary bodies were kept
+    const cols = new Set((this.db.prepare("PRAGMA table_info(exchanges)").all() as any[]).map((c) => c.name));
+    for (const c of ["req_binary", "resp_binary"]) if (!cols.has(c)) this.db.exec(`ALTER TABLE exchanges ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`);
   }
 
   startCapture(label: string | null, source = "browser"): number {
@@ -54,7 +59,7 @@ export class Store {
     const r = this.db
       .prepare(
         `INSERT INTO exchanges(capture_id, ts, method, url, host, path, req_headers, req_body, status, resp_headers,
-          resp_body, resp_truncated, page_url, ui_context, resource_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          resp_body, resp_truncated, req_binary, resp_binary, page_url, ui_context, resource_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         e.captureId,
@@ -69,6 +74,8 @@ export class Store {
         JSON.stringify(e.respHeaders),
         e.respBody,
         e.respTruncated ? 1 : 0,
+        e.reqBinary ? 1 : 0,
+        e.respBinary ? 1 : 0,
         e.pageUrl,
         e.uiContext,
         e.resourceType,
@@ -96,6 +103,8 @@ export class Store {
       respHeaders: JSON.parse(r.resp_headers),
       respBody: r.resp_body,
       respTruncated: !!r.resp_truncated,
+      reqBinary: !!r.req_binary,
+      respBinary: !!r.resp_binary,
       pageUrl: r.page_url,
       uiContext: r.ui_context,
       resourceType: r.resource_type,
