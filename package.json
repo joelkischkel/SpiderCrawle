@@ -1,0 +1,31 @@
+{
+  "name": "web-api-bridge",
+  "version": "0.1.0",
+  "description": "MCP server that learns a logged-in website's internal API from its own traffic and exposes it as guarded, typed tools.",
+  "type": "module",
+  "bin": { "web-api-bridge": "dist/server.js" },
+  "main": "dist/server.js",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node --disable-warning=ExperimentalWarning dist/server.js",
+    "dev": "tsx src/server.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --import tsx --test test/*.test.ts",
+    "mock-site": "tsx test/mock-site.ts"
+  },
+  "dependencies": {
+    "@apidevtools/swagger-parser": "^13.1.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
+    "fast-xml-parser": "^5.12.1",
+    "playwright": "^1.66.0",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.0"
+  }
+}

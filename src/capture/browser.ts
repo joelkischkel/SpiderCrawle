@@ -1,0 +1,225 @@
+import fs from "node:fs";
+import { chromium, type Browser, type BrowserContext, type Page, type Request } from "playwright";
+import { hostAllowed, sitePaths, UserError } from "../config.js";
+import { Store } from "../store/db.js";
+import type { SiteProfile } from "../types.js";
+import { isSecretHeader, redactBody, redactHeaders, redactUrl } from "./redact.js";
+
+const RESPONSE_CAP = 1_000_000;
+
+/** Hosts that are never API traffic for the site, even if they match an allowlist suffix. */
+const NOISE_HOST =
+  /(google-analytics|googletagmanager|doubleclick|segment\.(io|com)|sentry\.io|hotjar|mixpanel|amplitude|newrelic|nr-data|datadoghq|fullstory|intercom|launchdarkly|optimizely|clarity\.ms|facebook\.net|bat\.bing)/i;
+const NOISE_PATH = /\/(collect|beacon|telemetry|analytics|metrics|log|logs|rum|events?)\/?$/i;
+
+const UI_HOOK = `(() => {
+  if (window.__wabHooked) return; window.__wabHooked = true;
+  const describe = (t) => {
+    const el = (t && t.closest && t.closest('button,a,[role=button],[role=menuitem],[role=tab],[role=option],input[type=submit],input[type=button],summary,label')) || t;
+    if (!el) return '';
+    const txt = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || el.innerText || el.value || '';
+    return String(txt).replace(/\\s+/g, ' ').trim().slice(0, 80);
+  };
+  const send = (text) => { try { text && window.__wabUi && window.__wabUi(text); } catch (e) {} };
+  document.addEventListener('click', (e) => send(describe(e.target)), true);
+  document.addEventListener('submit', (e) => { const b = e.submitter || e.target; send(describe(b) || 'submit form'); }, true);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT') send('Enter in ' + (e.target.name || e.target.placeholder || 'input')); }, true);
+})();`;
+
+interface ActiveCapture {
+  id: number;
+  label: string | null;
+  store: Store;
+  count: number;
+}
+
+/** One live browser context per site: the logged-in session everything else runs through. */
+export class SiteBrowser {
+  readonly lastUi = new WeakMap<Page, { text: string; ts: number }>();
+  /** Latest values of secret and custom headers seen on the wire, keyed `host|header`. Memory only. */
+  readonly wire = new Map<string, { value: string; ts: number }>();
+  capture: ActiveCapture | null = null;
+  suppress = 0;
+
+  constructor(
+    public profile: SiteProfile,
+    public ctx: BrowserContext,
+    public headed: boolean,
+    private cdpBrowser: Browser | null,
+  ) {}
+
+  get isCdp() {
+    return this.cdpBrowser != null;
+  }
+
+  async install() {
+    await this.ctx.exposeBinding("__wabUi", ({ page }, text: string) => {
+      if (page) this.lastUi.set(page, { text: String(text).slice(0, 80), ts: Date.now() });
+    });
+    await this.ctx.addInitScript(UI_HOOK);
+    for (const p of this.ctx.pages()) await p.evaluate(UI_HOOK).catch(() => {});
+    this.ctx.on("requestfinished", (req) => void this.onRequest(req).catch(() => {}));
+    this.ctx.on("response", (res) => {
+      // SAP-style CSRF tokens come back on a response header; remember the latest one per host.
+      const tok = res.headers()["x-csrf-token"];
+      if (tok && !/^(required|fetch)$/i.test(tok)) {
+        try {
+          this.wire.set(`${new URL(res.url()).host}|x-csrf-token`, { value: tok, ts: Date.now() });
+        } catch {}
+      }
+    });
+  }
+
+  private isApi(req: Request, url: URL): boolean {
+    const t = req.resourceType();
+    if (t !== "xhr" && t !== "fetch") return false;
+    if (NOISE_HOST.test(url.host) || NOISE_PATH.test(url.pathname)) return false;
+    return hostAllowed(url.host, this.profile.apiHosts);
+  }
+
+  private async onRequest(req: Request) {
+    const url = new URL(req.url());
+    if (!this.isApi(req, url)) return;
+    const headers = await req.allHeaders();
+    for (const [k, v] of Object.entries(headers)) {
+      const n = k.toLowerCase();
+      if (n === "cookie" || n.startsWith(":")) continue;
+      if (isSecretHeader(n) && /^(fetch|required)$/i.test(v)) continue;
+      this.wire.set(`${url.host}|${n}`, { value: v, ts: Date.now() });
+    }
+    const cap = this.capture;
+    if (!cap || this.suppress > 0) return;
+    const res = await req.response();
+    let page: Page | null = null;
+    try {
+      page = req.frame().page();
+    } catch {}
+    const ui = page ? this.lastUi.get(page) : undefined;
+    let respBody: string | null = null;
+    let truncated = false;
+    if (res) {
+      try {
+        const buf = await res.body();
+        truncated = buf.length > RESPONSE_CAP;
+        respBody = buf.subarray(0, RESPONSE_CAP).toString("utf8");
+      } catch {
+        respBody = null;
+      }
+    }
+    const respHeaders = res ? await res.allHeaders() : {};
+    cap.store.insertExchange({
+      captureId: cap.id,
+      ts: Date.now(),
+      method: req.method(),
+      url: redactUrl(req.url()),
+      host: url.host,
+      path: url.pathname,
+      reqHeaders: redactHeaders(headers),
+      reqBody: redactBody(req.postData(), headers["content-type"] ?? ""),
+      status: res?.status() ?? 0,
+      respHeaders: redactHeaders(respHeaders),
+      respBody: redactBody(respBody, respHeaders["content-type"] ?? ""),
+      respTruncated: truncated,
+      pageUrl: page ? redactUrl(page.url()) : null,
+      uiContext: ui && Date.now() - ui.ts < 8000 ? ui.text : null,
+      resourceType: req.resourceType(),
+    });
+    cap.count++;
+  }
+
+  /** A tab on the app's origin, opened at startUrl when none exists. */
+  async appPage(): Promise<Page> {
+    const origin = new URL(this.profile.startUrl).origin;
+    const existing = this.ctx.pages().find((p) => {
+      try {
+        return new URL(p.url()).origin === origin;
+      } catch {
+        return false;
+      }
+    });
+    if (existing) return existing;
+    const blank = this.ctx.pages().find((p) => p.url() === "about:blank");
+    const page = blank ?? (await this.ctx.newPage());
+    await page.goto(this.profile.startUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => {});
+    return page;
+  }
+
+  async close() {
+    if (this.cdpBrowser) await this.cdpBrowser.close().catch(() => {});
+    else await this.ctx.close().catch(() => {});
+  }
+}
+
+export class BrowserManager {
+  private sites = new Map<string, SiteBrowser>();
+  private pending = new Map<string, Promise<SiteBrowser>>();
+
+  current(site: string): SiteBrowser | undefined {
+    return this.sites.get(site);
+  }
+
+  /**
+   * Get the site's browser. `headed: true` forces a visible window (relaunching a headless
+   * persistent profile); otherwise an open browser is reused or the runtime default is used.
+   */
+  async get(profile: SiteProfile, opts: { headed?: boolean } = {}): Promise<SiteBrowser> {
+    const key = profile.name;
+    const pend = this.pending.get(key);
+    if (pend) await pend.catch(() => {});
+    let sb = this.sites.get(key);
+    if (sb) {
+      sb.profile = profile;
+      if (!opts.headed || sb.headed || sb.isCdp) return sb;
+      if (sb.capture) throw new UserError("A headless capture is running; stop it before opening a headed window.");
+      await this.close(key);
+    }
+    const p = this.launch(profile, opts.headed ?? (process.env.WAB_HEADLESS === "1" ? false : !profile.browser.runtimeHeadless));
+    this.pending.set(key, p);
+    try {
+      sb = await p;
+      this.sites.set(key, sb);
+      return sb;
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+
+  private async launch(profile: SiteProfile, headed: boolean): Promise<SiteBrowser> {
+    if (process.env.WAB_HEADLESS === "1") headed = false;
+    let sb: SiteBrowser;
+    if (profile.browser.mode === "cdp") {
+      if (!profile.browser.cdpUrl) throw new UserError("browser.mode is cdp but browser.cdpUrl is not set (e.g. http://127.0.0.1:9222).");
+      const browser = await chromium.connectOverCDP(profile.browser.cdpUrl);
+      const ctx = browser.contexts()[0] ?? (await browser.newContext());
+      sb = new SiteBrowser(profile, ctx, true, browser);
+    } else {
+      const dir = sitePaths(profile.name).browserProfile;
+      fs.mkdirSync(dir, { recursive: true });
+      const ctx = await chromium.launchPersistentContext(dir, {
+        headless: !headed,
+        viewport: headed ? null : { width: 1366, height: 900 },
+        args: ["--disable-blink-features=AutomationControlled"],
+      });
+      sb = new SiteBrowser(profile, ctx, headed, null);
+    }
+    await sb.install();
+    return sb;
+  }
+
+  async close(site: string) {
+    const sb = this.sites.get(site);
+    if (!sb) return;
+    this.sites.delete(site);
+    if (sb.capture) {
+      sb.capture.store.stopCapture(sb.capture.id);
+      sb.capture.store.close();
+      sb.capture = null;
+    }
+    await sb.close();
+  }
+
+  async closeAll() {
+    await Promise.all([...this.sites.keys()].map((s) => this.close(s)));
+  }
+}

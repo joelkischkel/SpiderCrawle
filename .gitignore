@@ -1,0 +1,8 @@
+node_modules/
+dist/
+sites/*/traffic.db*
+sites/*/browser-profile/
+sites/*/audit.log
+sites/*/graphql-schema.json
+test-sites/
+*.log
