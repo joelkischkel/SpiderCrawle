@@ -29,18 +29,31 @@ const BROWSER_HEADERS = new Set([
   "range",
 ]);
 
-export const profileIdFor = (host: string) => host.replace(/[^a-zA-Z0-9]+/g, "_").toLowerCase();
+/** First path segment, e.g. /api for /api/v1/orders. */
+export const apiBase = (path: string) => {
+  const seg = path.split("/").find(Boolean);
+  return seg ? `/${seg.replace(/\(.*$/, "")}` : "/";
+};
+export const profileIdFor = (host: string, path = "/") => `${host}${apiBase(path)}`.replace(/[^a-zA-Z0-9]+/g, "_").replace(/_+$/, "").toLowerCase();
+
+/** The auth profile covering a URL: same host, same first path segment, else any on the host. */
+export function profileFor<T extends { host: string; pathPrefix?: string }>(profiles: T[], url: string): T | undefined {
+  const u = new URL(url);
+  return profiles.find((a) => a.host === u.host && a.pathPrefix === apiBase(u.pathname)) ?? profiles.find((a) => a.host === u.host);
+}
 
 const CSRF_COOKIE = /^(xsrf-token|csrf-token|csrftoken|_csrf|csrf|x-csrf-token|__host-csrf|ct0)$/i;
 
 export function detectAuth(exchanges: Exchange[]): AuthProfile[] {
   const byHost = new Map<string, Exchange[]>();
   for (const e of exchanges) {
-    if (!byHost.has(e.host)) byHost.set(e.host, []);
-    byHost.get(e.host)!.push(e);
+    const k = `${e.host} ${apiBase(e.path)}`;
+    if (!byHost.has(k)) byHost.set(k, []);
+    byHost.get(k)!.push(e);
   }
   const profiles: AuthProfile[] = [];
-  for (const [host, list] of byHost) {
+  for (const [key, list] of byHost) {
+    const [host, pathPrefix] = key.split(" ");
     const n = list.length;
     const headerCount = new Map<string, number>();
     const headerValues = new Map<string, Map<string, number>>();
@@ -89,8 +102,9 @@ export function detectAuth(exchanges: Exchange[]): AuthProfile[] {
       else staticHeaders[k] = value;
     }
     profiles.push({
-      id: profileIdFor(host),
+      id: profileIdFor(host, pathPrefix),
       host,
+      pathPrefix,
       ...(bearer ? { bearer } : {}),
       cookies: [...cookies].sort(),
       ...(csrf ? { csrf } : {}),

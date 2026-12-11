@@ -216,7 +216,7 @@ const ARR = new Set(["Schema", "EntityType", "ComplexType", "Property", "Navigat
 export function parseMetadata(xml: string): EdmModel | null {
   let doc: any;
   try {
-    doc = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "", removeNSPrefix: true, isArray: (n) => ARR.has(n) }).parse(xml);
+    doc = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "", removeNSPrefix: true, isArray: (n, _path, _leaf, isAttribute) => !isAttribute && ARR.has(n) }).parse(xml);
   } catch {
     return null;
   }
@@ -375,7 +375,7 @@ export function opsFromMetadata(model: EdmModel, root: string, authProfile: stri
     ].map(([name, description]) => ({ name, in: "query" as const, required: false, description, schema: { type: name === "$top" || name === "$skip" ? "integer" : "string" } }));
     ops.push(mk({ opId: `${r}_list`, method: "GET", path: coll, summary: `List ${es.name}`, description: `Query the ${es.name} entity set.${nav}`, params: sys, responses: { "200": { description: "OK", contentType: "application/json", schema: wrapList(ent) } }, crud: { resource: r, role: "list", readOnly: true }, pagination: { style: "odata", params: { top: "$top", skip: "$skip" }, nextField: v === "4" ? "@odata.nextLink" : "__next" }, odata: { version: v, entitySet: es.name } }));
     if (keys.length) {
-      ops.push(mk({ opId: `${r}_get`, method: "GET", path: item, summary: `Get one ${es.name} by key`, description: `Read one ${es.type.name} by key.${nav}`, params: [...keys, sys[0 + 1], sys[2]], responses: { "200": { description: "OK", contentType: "application/json", schema: wrapOne(ent) } }, crud: { resource: r, role: "get", readOnly: true }, odata: { version: v, entitySet: es.name }, ifMatch: false }));
+      ops.push(mk({ opId: `${r}_get`, method: "GET", path: item, summary: `Get one ${es.name} by key`, description: `Read one ${es.type.name} by key.${nav}`, params: [...keys, sys[1], sys[2]], responses: { "200": { description: "OK", contentType: "application/json", schema: wrapOne(ent) } }, crud: { resource: r, role: "get", readOnly: true }, odata: { version: v, entitySet: es.name }, ifMatch: false }));
       if (es.updatable)
         ops.push(mk({ opId: `${r}_update`, method: "PATCH", path: item, summary: `Update a ${es.type.name}`, description: `Change fields of one ${es.type.name}. Send only the fields to change.`, params: keys, requestBody: { contentType: "application/json", schema: ent, required: true }, responses: { "204": { description: "Updated" } }, crud: { resource: r, role: "update", readOnly: false }, odata: { version: v, entitySet: es.name, ...(v === "2" ? { tunnelMethod: "MERGE" } : {}) }, ifMatch: true }));
       if (es.deletable)

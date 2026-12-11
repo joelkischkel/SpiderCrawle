@@ -104,6 +104,8 @@ export interface Operation {
 export interface AuthProfile {
   id: string;
   host: string;
+  /** First path segment the profile covers, e.g. /api. One host often serves several APIs. */
+  pathPrefix: string;
   bearer?: { header: string; scheme: string; jwt: boolean };
   cookies: string[];
   cookiesRequired?: boolean;

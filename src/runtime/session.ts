@@ -116,18 +116,21 @@ export class SessionManager {
     if (cached) return { header, value: cached };
     let value: string | null = sb.wire.get(`${host}|${header}`)?.value ?? null;
     if (!value && ap?.csrf?.cookieName) value = (await sb.ctx.cookies()).find((c) => c.name === ap.csrf!.cookieName)?.value ?? null;
+    const learnedHandshake = ap?.csrf?.source === "handshake" || !ap?.csrf;
+    if (!value && learnedHandshake) value = await handshake(ap?.csrf?.fetchUrl || fallbackUrl, header);
     if (!value && ap?.csrf) {
       const page = await sb.appPage().catch(() => null);
-      value = page ? await page.evaluate(() => document.querySelector<HTMLMetaElement>('meta[name*="csrf" i], meta[name*="xsrf" i]')?.content ?? null).catch(() => null) : null;
+      value = page ? await page.evaluate(() => document.querySelector<HTMLMetaElement>('meta[name="csrf-token" i], meta[name="_csrf" i], meta[name="xsrf-token" i], meta[name="csrf_token" i]')?.content ?? null).catch(() => null) : null;
     }
-    if (!value && (ap?.csrf?.source === "handshake" || !ap?.csrf)) value = await handshake(ap?.csrf?.fetchUrl || fallbackUrl, header);
     if (!value) return null;
     this.csrf.set(key, value);
     return { header, value };
   }
 
-  invalidateCsrf(site: string, host: string) {
+  /** Forget a rejected CSRF token, cached or seen on the wire, so the next one is fetched fresh. */
+  invalidateCsrf(site: string, host: string, sb?: SiteBrowser) {
     for (const k of [...this.csrf.keys()]) if (k.startsWith(`${site}|${host}|`)) this.csrf.delete(k);
+    if (sb) for (const k of [...sb.wire.keys()]) if (k.startsWith(`${host}|`) && /csrf|xsrf/.test(k)) sb.wire.delete(k);
   }
 
   /** Headers to add to a call: tenant and other static headers, live secrets, bearer token. */
