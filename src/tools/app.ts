@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import { BrowserManager } from "../capture/browser.js";
+import { BrowserManager, snapshot } from "../capture/browser.js";
 import { importHar } from "../capture/har.js";
-import { defaultProfile, listSites, loadProfile, saveProfile, sitePaths, sitesDir, UserError } from "../config.js";
+import { defaultProfile, hostAllowed, listSites, loadProfile, saveProfile, sitePaths, sitesDir, UserError } from "../config.js";
 import { analyze } from "../learn/analyze.js";
 import { tryParseJson } from "../learn/schema.js";
 import { joinSegs, templatePath } from "../learn/template.js";
@@ -12,6 +12,8 @@ import { Store } from "../store/db.js";
 import type { Operation, SiteProfile, SiteSpec } from "../types.js";
 
 const OP_ID = /^[a-z0-9_]{1,56}$/;
+// ponytail: label heuristic for UI controls that destroy data or spend money; a miss means one click goes through unconfirmed.
+const RISKY_CLICK = /\b(delete|remove|destroy|discard|erase|purge|revoke|deactivate|terminate|pay|purchase|buy|place order|checkout)\b/i;
 
 export class App {
   readonly browsers = new BrowserManager();
@@ -166,7 +168,7 @@ export class App {
       recording: `xhr/fetch calls to ${profile.apiHosts.join(", ")}`,
       pageUrl: page.url(),
       ...(login ? { loginRequired: "The window shows a sign-in page. Sign in there yourself; recording continues." } : {}),
-      next: "Use the app in the browser window. To see every verb, create, edit and delete one test object per resource. Call capture_stop when done.",
+      next: "Use the app in the browser window, or drive it yourself with browse (snapshot, then click/fill by ref). To see every verb, create, edit and delete one test object per resource. Call capture_stop when done.",
     };
   }
 
@@ -205,6 +207,63 @@ export class App {
     } finally {
       store.close();
     }
+  }
+
+  /** Let the model drive the site's browser: the capture (if running) records what its actions trigger. */
+  async browse(a: { site?: string; action: "snapshot" | "goto" | "click" | "fill" | "select" | "press" | "back"; ref?: number; url?: string; value?: string; key?: string; confirm?: boolean }) {
+    const profile = this.profile(a.site);
+    const sb = await this.browsers.get(profile);
+    const page = await sb.appPage();
+    const target = async () => {
+      if (a.ref == null) throw new UserError(`${a.action} needs ref, an element number from the last snapshot.`);
+      const loc = page.locator(`[data-wab-ref="${a.ref}"]`).first();
+      if (!(await loc.count())) throw new UserError(`No element ${a.ref} on the page any more. Take a new snapshot.`, "stale_ref");
+      return loc;
+    };
+    switch (a.action) {
+      case "snapshot":
+        break;
+      case "goto": {
+        const u = new URL(a.url ?? "", page.url());
+        if (!hostAllowed(u.host, profile.apiHosts)) throw new UserError(`${u.host} is not one of the site's hosts (${profile.apiHosts.join(", ")}).`, "host_not_allowed");
+        await page.goto(u.toString(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+        break;
+      }
+      case "click": {
+        const loc = await target();
+        const label = await loc.evaluate((e: any) => e.getAttribute("aria-label") || e.getAttribute("title") || e.innerText || e.value || "");
+        if (RISKY_CLICK.test(label) && !a.confirm) {
+          return { site: profile.name, notClicked: true, ref: a.ref, label: String(label).trim().slice(0, 80), message: "This control looks destructive or spends money. Click only a test object you created, and pass confirm: true." };
+        }
+        await loc.click({ timeout: 10_000 });
+        break;
+      }
+      case "fill": {
+        const loc = await target();
+        if ((await loc.getAttribute("type"))?.toLowerCase() === "password") throw new UserError("This server never types passwords. Ask the user to sign in in the browser window (session_login).", "password_field");
+        await loc.fill(a.value ?? "", { timeout: 10_000 });
+        break;
+      }
+      case "select":
+        await (await target()).selectOption(a.value ?? "", { timeout: 10_000 });
+        break;
+      case "press":
+        if (!a.key) throw new UserError("press needs key, e.g. Enter.");
+        if (a.ref != null) await (await target()).press(a.key, { timeout: 10_000 });
+        else await page.keyboard.press(a.key);
+        break;
+      case "back":
+        await page.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
+        break;
+    }
+    await sb.settle();
+    const snap = await snapshot(page);
+    return {
+      site: profile.name,
+      ...(sb.capture ? { recording: true, recorded: sb.capture.count } : { recording: false }),
+      ...(onLoginPage(profile, snap.url) ? { loginRequired: "Sign-in page: ask the user to sign in in the browser window. Never type their password." } : {}),
+      ...snap,
+    };
   }
 
   // ---------------------------------------------------------------- learn & review

@@ -78,7 +78,7 @@ export function createServer(app: App): Server {
 }
 
 const INSTRUCTIONS = `Turns a website the user is logged into into tools, learned from the site's own front-end traffic.
-Learn a site: site_init -> capture_start (user signs in and clicks through; create/edit/delete one test object per resource) -> capture_stop -> learn_analyze -> spec_review.
+Learn a site: site_init -> capture_start (user signs in; then the user or you, with browse, clicks through every view; create/edit/delete one test object per resource) -> capture_stop -> learn_analyze -> spec_review.
 Use it: typed <site>_<operation> tools for small APIs, or list_operations -> describe_operation -> call_operation.
 Reads are on by default; writes need site_configure(writesEnabled: true) and spec_set_enabled per operation. Destructive calls need confirm: true; dryRun previews any call.
 On login_required, call session_login and let the user sign in. Never ask for passwords. Only automate sites whose terms allow it.`;

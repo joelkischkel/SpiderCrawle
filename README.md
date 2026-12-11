@@ -38,7 +38,7 @@ Options:
 Ask Claude something like "learn the API of https://app.example.com". It goes through:
 
 1. **`site_init`**: give the site a name, the app URL and any extra API hosts.
-2. **`capture_start`**: a Chromium window opens with a persistent profile for the site. Sign in yourself; recording keeps going while you do. Then click through the app. To see every verb, create, edit and delete one test object per resource.
+2. **`capture_start`**: a Chromium window opens with a persistent profile for the site. Sign in yourself; recording keeps going while you do. Then click through the app, or let Claude do it with **`browse`** (snapshot the page, then click/fill/select by element ref; it never types passwords and wants `confirm: true` before clicking delete- or pay-like controls). To see every verb, create, edit and delete one test object per resource.
 3. **`capture_stop`**: returns call counts per endpoint.
 4. **`learn_analyze`**: builds `sites/<site>/openapi.yaml`.
 5. **`spec_review`**: lists every operation with its risk, samples and the UI action that triggered it. Claude can rename operations and rewrite descriptions with `spec_update_operation` (the naming pass).

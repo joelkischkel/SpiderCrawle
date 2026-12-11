@@ -44,11 +44,19 @@ test("capture, learn, review, call", async (t) => {
     await page.fill("input[name=password]", "pw");
     await page.click("text=Sign in");
     await page.waitForSelector("#load");
+    // The model drives the app through browse; settle() must wait for each click's API calls.
+    let snap: any = await app.browse({ action: "snapshot" });
+    assert.ok(!snap.loginRequired && snap.recording);
     for (const label of ["Load orders", "New order", "Open order", "Save order", "Release", "Show lines", "Customer", "Rename customer", "Products", "Delete order", "Load orders"]) {
-      await page.click(`text=${label}`);
-      await page.waitForFunction(() => (window as any).__pending === 0);
-      await page.waitForTimeout(150);
+      const ref = snap.elements.find((e: any) => e.label === label)?.ref;
+      assert.ok(ref, `no element "${label}" in snapshot`);
+      if (label === "Delete order") {
+        const held: any = await app.browse({ action: "click", ref });
+        assert.equal(held.notClicked, true, "destructive click must need confirm");
+      }
+      snap = await app.browse({ action: "click", ref, confirm: label === "Delete order" });
     }
+    await assert.rejects(app.browse({ action: "goto", url: "https://example.com/" }), /not one of the site's hosts/);
     const stopped = app.captureStop({});
     assert.ok(stopped.exchanges >= 15, `recorded ${stopped.exchanges}`);
     assert.ok(stopped.endpoints.some((e) => e.endpoint.includes("/api/v1/orders/{orderId}") && e.ui.includes("Delete order")));

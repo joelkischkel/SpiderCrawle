@@ -1,0 +1,19 @@
+{
+  "name": "local",
+  "startUrl": "http://127.0.0.1:50728/",
+  "apiHosts": [
+    "127.0.0.1:50728"
+  ],
+  "browser": {
+    "mode": "persistent",
+    "runtimeHeadless": true
+  },
+  "executionMode": "in-page",
+  "writesEnabled": false,
+  "typedToolsMax": 30,
+  "rateLimit": {
+    "perSecond": 2,
+    "burst": 5
+  },
+  "maxResultChars": 40000
+}

@@ -60,6 +60,25 @@ export function staticTools(app: App): ToolDef[] {
       annotations: { ...LOCAL_WRITE, idempotentHint: false, openWorldHint: true },
       handler: (a) => app.captureStart(a),
     },
+    {
+      name: "browse",
+      description:
+        "Drive the site's browser yourself, e.g. to explore the app while capture_start records. snapshot lists the page's visible interactive elements by ref, with the page text; click/fill/select/press act on a ref; goto stays on the site's hosts; back goes back. Every action returns a fresh snapshot. Never types passwords: on a sign-in page ask the user to sign in. A click on a delete/remove/pay-like control needs confirm: true; use it only on test objects you created.",
+      inputSchema: obj(
+        {
+          site,
+          action: { type: "string", enum: ["snapshot", "goto", "click", "fill", "select", "press", "back"] },
+          ref: { type: "integer", minimum: 1, description: "Element number from the last snapshot (click, fill, select; optional for press)" },
+          url: { type: "string", description: "goto: absolute URL or path on the app" },
+          value: { type: "string", description: "fill: text to type. select: option value or label." },
+          key: { type: "string", description: "press: key name, e.g. Enter, Escape, Tab" },
+          confirm: { type: "boolean", description: "Allow a click on a control that looks destructive" },
+        },
+        ["action"],
+      ),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      handler: (a) => app.browse(a),
+    },
     { name: "capture_stop", description: "Stop recording; returns call counts per endpoint.", inputSchema: obj({ site }), annotations: LOCAL_WRITE, handler: (a) => app.captureStop(a) },
     {
       name: "capture_import_har",

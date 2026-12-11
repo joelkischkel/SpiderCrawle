@@ -26,6 +26,43 @@ const UI_HOOK = `(() => {
   document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT') send('Enter in ' + (e.target.name || e.target.placeholder || 'input')); }, true);
 })();`;
 
+/**
+ * Numbers the page's visible interactive elements (data-wab-ref) so browse can act on them.
+ * A string, not a function: tsx/esbuild name helpers would break inside page.evaluate.
+ * ponytail: top document only, no iframes or shadow DOM; add when a site needs them.
+ */
+const SNAPSHOT = `(() => {
+  const SEL = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=switch],[onclick],[contenteditable=""],[contenteditable=true]';
+  const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+  document.querySelectorAll('[data-wab-ref]').forEach((e) => e.removeAttribute('data-wab-ref'));
+  const elements = [];
+  for (const el of document.querySelectorAll(SEL)) {
+    if (elements.length >= 200) break;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || el.disabled || getComputedStyle(el).visibility === 'hidden') continue;
+    const ref = elements.length + 1;
+    el.setAttribute('data-wab-ref', String(ref));
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const e = { ref, tag: el.tagName.toLowerCase() };
+    if (el.getAttribute('role')) e.role = el.getAttribute('role');
+    if (type) e.type = type;
+    e.label = clean(el.getAttribute('aria-label') || el.getAttribute('title') || (el.labels && el.labels[0] && el.labels[0].innerText) || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || (type !== 'password' && el.value));
+    if (el.name) e.name = el.name;
+    if ('value' in el && el.tagName !== 'BUTTON' && type !== 'password' && el.value) e.value = clean(el.value);
+    if (el.tagName === 'SELECT') e.options = [...el.options].slice(0, 30).map((o) => clean(o.text));
+    if (el.href) e.href = el.origin === location.origin ? el.pathname + el.search + el.hash : el.href;
+    elements.push(e);
+  }
+  const text = (document.body ? document.body.innerText : '').replace(/\\n\\s*\\n+/g, '\\n').slice(0, 4000);
+  return { url: location.href, title: document.title, elements, text };
+})()`;
+
+export type PageSnapshot = { url: string; title: string; elements: Array<Record<string, unknown>>; text: string };
+
+export function snapshot(page: Page): Promise<PageSnapshot> {
+  return page.evaluate(SNAPSHOT);
+}
+
 interface ActiveCapture {
   id: number;
   label: string | null;
@@ -40,6 +77,7 @@ export class SiteBrowser {
   readonly wire = new Map<string, { value: string; ts: number }>();
   capture: ActiveCapture | null = null;
   suppress = 0;
+  inflight = 0;
 
   constructor(
     public profile: SiteProfile,
@@ -58,7 +96,12 @@ export class SiteBrowser {
     });
     await this.ctx.addInitScript(UI_HOOK);
     for (const p of this.ctx.pages()) await p.evaluate(UI_HOOK).catch(() => {});
-    this.ctx.on("requestfinished", (req) => void this.onRequest(req).catch(() => {}));
+    this.ctx.on("request", () => this.inflight++);
+    this.ctx.on("requestfailed", () => (this.inflight = Math.max(0, this.inflight - 1)));
+    this.ctx.on("requestfinished", (req) => {
+      this.inflight = Math.max(0, this.inflight - 1);
+      void this.onRequest(req).catch(() => {});
+    });
     this.ctx.on("response", (res) => {
       // SAP-style CSRF tokens come back on a response header; remember the latest one per host.
       const tok = res.headers()["x-csrf-token"];
@@ -125,6 +168,21 @@ export class SiteBrowser {
       resourceType: req.resourceType(),
     });
     cap.count++;
+  }
+
+  /**
+   * Wait until no request has been in flight for 500 ms, so the calls an action triggered are recorded.
+   * ponytail: capped at maxMs because long-polling never goes quiet.
+   */
+  async settle(maxMs = 8000) {
+    const end = Date.now() + maxMs;
+    await new Promise((r) => setTimeout(r, 150));
+    let quietSince = Date.now();
+    while (Date.now() < end) {
+      if (this.inflight > 0) quietSince = Date.now();
+      else if (Date.now() - quietSince >= 500) return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
   }
 
   /** A tab on the app's origin, opened at startUrl when none exists. */
